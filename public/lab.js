@@ -142,8 +142,19 @@ window.ChartDeskLab = (() => {
 					cond = RULES.cleanCond({ kind: 'signal', type, signal: next.signals[0][0] });
 					render();
 				}, RULES.signalDefs()), select(cond.signal, def.signals.map(([id, label]) => [id, label]), (signal) => {
-					cond.signal = signal;
+					cond = RULES.cleanCond({ ...cond, signal });
+					render();
 				})];
+				if (RULES.isBulldanAlert(cond)) {
+					for (const [bit, label] of IND.bulldanAlertKinds) {
+						const checkbox = el('input', { type: 'checkbox' });
+						checkbox.checked = Boolean(cond.planAlertKinds & bit);
+						checkbox.addEventListener('change', () => {
+							cond.planAlertKinds = checkbox.checked ? cond.planAlertKinds | bit : cond.planAlertKinds & ~bit;
+						});
+						parts.push(el('label', { class: 'alert-check' }, checkbox, el('span', { text: label })));
+					}
+				}
 				for (const param of def.params) {
 					parts.push(number(cond.params[param.k], (value) => {
 						cond.params = RULES.cleanParams(def, { ...cond.params, [param.k]: value });
@@ -350,7 +361,8 @@ window.ChartDeskLab = (() => {
 				if (bars.length < 30) throw new Error('봉이 너무 적습니다. 기간을 늘리거나 차트를 왼쪽으로 끌어 과거 봉을 더 불러오세요.');
 				status.textContent = '계산 중…';
 				await new Promise(resolve => setTimeout(resolve));
-				const context = { tzOffset: APP.tzOffset, symbol: target.symbol, interval: target.interval, info: APP.symbolInfo(target.symbol) };
+				const planClosedBefore = Date.now() / 1000 + APP.tzOffset - APP.INTERVAL_SECONDS[target.interval];
+				const context = { tzOffset: APP.tzOffset, symbol: target.symbol, interval: target.interval, info: APP.symbolInfo(target.symbol), planClosedBefore };
 				const result = RULES.backtest(bars, strategy, context);
 				status.textContent = `${ APP.symbolTitle(target.symbol) } · ${ APP.intervalLabel(target.interval) }봉 ${ bars.length.toLocaleString() }개 (${ when(bars[0].time) } ~ ${ when(bars[bars.length - 1].time) })${ target.noPaging && period.value !== 'loaded' ? ' · 이 종목은 과거 봉을 더 받을 수 없어 차트의 봉만 썼습니다' : '' }`;
 				showResults(results, result, bars, strategy, target);
@@ -689,7 +701,7 @@ window.ChartDeskLab = (() => {
 					const last = bars[bars.length - 1];
 					const use = !live.checked && last && last.time + seconds > now ? bars.slice(0, -1) : bars;
 					if (use.length < 20) throw new Error('봉 부족');
-					const run = RULES.evaluator(use, { tzOffset: APP.tzOffset, symbol: item.id, interval: frame, info: APP.symbolInfo(item.id) });
+					const run = RULES.evaluator(use, { tzOffset: APP.tzOffset, symbol: item.id, interval: frame, info: APP.symbolInfo(item.id), planClosedBefore: now - seconds });
 					const hits = run.combine(chosen, 'all');
 					let ago = -1;
 					for (let k = 0; k < back; k++) {

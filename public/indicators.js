@@ -2325,7 +2325,7 @@ window.ChartDeskIndicators = (() => {
 			context.setLineDash(seg.dash ?? []);
 			context.beginPath();
 			context.moveTo(ax, ay);
-			context.lineTo(bx, by);
+			context.lineTo(bx + (ax === bx && ay === by && seg.point ? 4 : 0), by);
 			context.stroke();
 			context.setLineDash([]);
 			if (seg.text) {
@@ -2339,7 +2339,7 @@ window.ChartDeskIndicators = (() => {
 			const [at, y] = [x(mark.i), view.priceY(mark.price)];
 			if (at === null || y === null || at < -10 || at > view.width + 10) continue;
 			const color = paint(mark.color ?? (mark.dir > 0 ? 'up' : 'down'));
-			const tip = y + (mark.dir > 0 ? 6 : -6);
+			const tip = y + (mark.dir > 0 ? 1 : -1) * (6 + (mark.offset ?? 0));
 			context.fillStyle = color;
 			context.beginPath();
 			context.moveTo(at, tip);
@@ -2348,6 +2348,7 @@ window.ChartDeskIndicators = (() => {
 			context.closePath();
 			context.fill();
 			if (mark.text) context.fillText(mark.text, at, tip + (mark.dir > 0 ? 15 : -15));
+			if (mark.subtitle) context.fillText(mark.subtitle, at, tip + (mark.dir > 0 ? 28 : -28), view.width - 12);
 		}
 		context.restore();
 	}
@@ -3086,17 +3087,29 @@ window.ChartDeskIndicators = (() => {
 
 	// ---------- 불장단타왕: 공개 강의 내용을 바탕으로 만든 세트 ----------
 	const bool = (k, label, def = 1) => ({ ...num(k, label, def, 0), type: 'boolean' });
+	const bulldanEntries = [['trap', '트랩', '트랩★'], ['pistol', '권총'], ['lshape', 'ㄴ자'], ['oversold', '과매도', '과매도2'], ['pullback', '눌림'], ['wick', '꼬리'], ['breakout', '돌파']];
+	const bulldanEntryOption = id => `plan${ id[0].toUpperCase() }${ id.slice(1) }`;
+	const bulldanAlertSetups = bulldanEntries.map(([id, label]) => [id, label, bulldanEntryOption(id)]);
 	const bulldanRsiParams = [
 		bool('stageColors', '단계 색칠'),
 		num('rsiLen', 'RSI 기간', 14), num('os1', '과매도 1단계', 30, 0), num('os2', '과매도 2단계', 20, 0),
 		num('ob1', '과매수 1단계', 70, 0), num('ob2', '과매수 2단계', 80, 0),
 		bool('divergence', '다이버전스 표시'), num('prd', '다이버전스 피벗 좌우 봉 수', 5), num('divBars', '다이버전스 비교 봉 수', 100),
 	];
+	const bulldanPlanParams = [
+		bool('plan', '매매 계획'),
+		...bulldanAlertSetups.map(([id, label, key]) => bool(key, `계획 진입 · ${ label }`, Number(id === 'wick' || id === 'pistol'))),
+		num('seed', '시드 (호가 통화)', 0, 0, 0.01), { ...num('leverage', '레버리지', 1), max: 125 }, num('feePct', '수수료 % (편도)', 0.05, 0, 0.01),
+		{ ...num('budgetPct', '계획 예산 %', 40, 0.1, 0.1), max: 100 }, num('planSplits', '분할 수', 4),
+		bool('crashStop', '급락 시 바로 손절', 0),
+		{ ...num('rotationWhere', '순환 매수 위치', 0, 0), max: 1, options: [[0, '간격'], [1, '전저점']] },
+	];
 	const bulldanParams = [
 		{ ...num('type', `이평 종류 (${ MA_TYPES })`, 1), options: [[1, 'SMA (코인)'], [2, 'EMA (주식)']] },
 		...[7, 25, 50, 100, 200].map(n => num(`ma${ n }`, `${ n }선 기간`, n)),
 		num('vwma', 'VWMA 기간', 100),
 		bool('showRsi', 'RSI 칸 표시'), bool('showProfile', '매물대 표시', 0), bool('showBoxes', '박스 격자 표시', 0), num('boxBars', '박스 몸통 범위 봉 수', 100, 2),
+		...bulldanPlanParams,
 		{ ...num('base', '기준 이평', 50), options: [[25, '25선'], [50, '50선'], [100, '100선'], [200, '200선'], [0, 'VWMA']], min: 0 },
 		bool('cycle', '사이클 필터'), bool('trap', '트랩 표시'), bool('pistol', '권총 표시'), bool('lshape', 'ㄴ자 표시'),
 		bool('oversold', '과매도 표시'), bool('pullback', '눌림 표시'), bool('wick', '꼬리 표시'), bool('breakout', '돌파 표시', 0),
@@ -3112,17 +3125,22 @@ window.ChartDeskIndicators = (() => {
 		num('squeezeBars', '돌파 수렴·고점 비교 봉 수', 20, 2), num('chopBars', '횡보 교차 확인 봉 수', 20), num('chopCount', '횡보 교차 횟수 이상', 4),
 		...bulldanRsiParams,
 	];
-	const bulldanCounts = new Set(['ma7', 'ma25', 'ma50', 'ma100', 'ma200', 'vwma', 'boxBars', 'trapLookback', 'left', 'right', 'strongBars', 'pistolLookback', 'lLookback', 'retestBars', 'atrLen', 'atrFast', 'atrSlow', 'riseBars', 'slopeBars', 'volLen', 'pullbackMax', 'squeezeBars', 'chopBars', 'chopCount', 'rsiLen', 'prd', 'divBars']);
+	const bulldanCounts = new Set(['ma7', 'ma25', 'ma50', 'ma100', 'ma200', 'vwma', 'boxBars', 'trapLookback', 'left', 'right', 'strongBars', 'pistolLookback', 'lLookback', 'retestBars', 'atrLen', 'atrFast', 'atrSlow', 'riseBars', 'slopeBars', 'volLen', 'pullbackMax', 'squeezeBars', 'chopBars', 'chopCount', 'rsiLen', 'prd', 'divBars', 'planSplits', 'rotationWhere']);
 	function bulldanSettings(params) {
 		const p = {};
 		for (const param of bulldanParams) {
 			const value = Number(params?.[param.k] ?? param.def);
-			p[param.k] = Number.isFinite(value) ? Math.max(param.min, value) : param.def;
+			p[param.k] = Number.isFinite(value) ? Math.min(param.max ?? Infinity, Math.max(param.min, value)) : param.def;
 			if (bulldanCounts.has(param.k)) p[param.k] = Math.round(p[param.k]);
 		}
 		p.os1 = Math.min(100, p.os1); p.os2 = Math.min(p.os1, p.os2);
 		p.ob1 = Math.min(100, p.ob1); p.ob2 = Math.min(100, Math.max(p.ob1, p.ob2));
+		p.quantityPrecision = params?.quantityPrecision;
 		return p;
+	}
+	function bulldanHistoryLength(params) {
+		const p = bulldanSettings(params);
+		return Math.max(200, p.ma25, p.ma50, p.ma100, p.ma200, p.vwma, p.rsiLen, p.atrLen, p.atrFast, p.atrSlow, p.volLen, p.lLookback, p.trapLookback) + 100;
 	}
 	/** 실시간 차트에서는 마감 시각 전의 봉을 타점·피벗 확정에 사용하지 않는다. */
 	const bulldanClosed = (s, i, context) => !Number.isFinite(context?.closedBefore) || s.t[i] < context.closedBefore;
@@ -3131,17 +3149,371 @@ window.ChartDeskIndicators = (() => {
 		for (const mark of out.$signalMarks ?? []) if (texts.includes(mark.text)) hits[mark.i] = true;
 		return hits;
 	};
-	const bulldanEntries = [['trap', '트랩', '트랩★'], ['pistol', '권총'], ['lshape', 'ㄴ자'], ['oversold', '과매도', '과매도2'], ['pullback', '눌림'], ['wick', '꼬리'], ['breakout', '돌파']];
+	const bulldanSetupIds = new Map(bulldanEntries.flatMap(([id, ...texts]) => texts.map(text => [text, id])));
+	const bulldanBuyKinds = ['entry', 'rotateBuy'];
+	const bulldanProfit = event => ['target', 'rotateSell', 'escape'].includes(event.kind);
+	const bulldanAlertKinds = [
+		[1, '1차 매수', '매수', event => event.kind === 'entry'],
+		[2, '순환 매수', '순환', event => event.kind === 'rotateBuy'],
+		[4, '익절', '익절', bulldanProfit],
+		[8, '전량 청산', '청산', event => event.closed === true],
+	];
+	const bulldanAlertMask = bulldanAlertKinds.reduce((mask, [bit]) => mask | bit, 0);
+	const bulldanAlertMatch = (event, cond) => bulldanAlertKinds.some(([bit, , , check]) => ((cond?.planAlertKinds ?? bulldanAlertMask) & bit) !== 0 && check(event));
+	const bulldanPlanConditions = [
+		['planBuy', '계획 매수', event => bulldanBuyKinds.includes(event.kind)],
+		['planEntry', '계획 매수(1차)', event => event.kind === 'entry'],
+		['planProfit', '계획 익절', bulldanProfit],
+		['planExit', '계획 전량 청산', event => event.closed === true],
+		['planAny', '추천 타점', bulldanAlertMatch],
+	];
+	const bulldanPlanSignals = bulldanPlanConditions.map(([id, label, check]) => [id, label, (out, s, params, cond) => {
+		const hits = new Array(s.n).fill(false);
+		for (const event of out?.$plan?.events ?? []) if (check(event, cond)) hits[event.i] = true;
+		return hits;
+	}]);
+	function bulldanSignalDetail(out, id, index, cond, context) {
+		const plan = bulldanPlanConditions.find(([key]) => key === id);
+		if (plan) {
+			const state = out?.$plan?.states[index];
+			const events = state?.actions.filter(event => plan[2](event, cond)) ?? [];
+			if (id !== 'planAny') return events.map(event => `${ event.text } — ${ event.reason }`).join(' / ');
+			if (!events.length) return '';
+			const lines = events.map(event => `${ event.text }${ event.detail ? ` · ${ event.detail }` : '' } — ${ event.reason }`);
+			if (!events.some(event => event.kind === 'entry')) lines.push(`진입 이유: ${ events[0].setupReason }`);
+			const position = state.position;
+			if (position && events.some(event => bulldanBuyKinds.includes(event.kind))) {
+				const price = value => bulldanFormat(value, 'price', context?.pricePrecision);
+				const next = position.nextRotation;
+				const buy = next === null ? '순환 매수 분할 완료' : next.price === null ? '순환 매수 전저 확인 대기'
+					: `순환 매수 ≤ ${ price(next.price) }${ next.support === null ? '' : ` (전저 ${ price(next.support) } 회복)` }`;
+				const escape = position.rescue ? '탈출' : '구조 시 탈출';
+				lines.push(`다음: ${ buy } · ${ escape } ≥ ${ price(position.escape) } · 최종 손절 < ${ price(position.stop) }`);
+			}
+			return lines.join('\n');
+		}
+		return out?.$signalMarks?.find(mark => mark.i === index && bulldanSetupIds.get(mark.text) === id)?.reason;
+	}
+	const bulldanFormats = new Map();
+	function bulldanFormat(value, kind, precision) {
+		const size = Math.abs(value);
+		let digits = 2, minimum = 0;
+		if (kind === 'price') digits = bulldanDigits(precision) ?? (size >= 100 ? 2 : size >= 1 ? 4 : size >= 0.01 ? 5 : 8);
+		else if (kind === 'quantity') digits = bulldanDigits(precision);
+		else if (kind === 'rsi' || kind === 'multiple') minimum = digits = 1;
+		else if (kind === 'money') minimum = digits;
+		const key = `${ kind }/${ digits }`;
+		if (!bulldanFormats.has(key)) {
+			const rounding = digits === null ? { maximumSignificantDigits: 4 } : { minimumFractionDigits: minimum, maximumFractionDigits: digits };
+			bulldanFormats.set(key, new Intl.NumberFormat('ko-KR', { ...rounding, useGrouping: kind === 'money' || kind === 'quantity' }));
+		}
+		return bulldanFormats.get(key).format(value);
+	}
+	const bulldanSum = (lots, value) => lots.reduce((total, lot) => total + value(lot), 0);
+	const bulldanCost = pos => bulldanSum(pos.lots, lot => lot.qty * lot.price);
+	const bulldanQty = pos => bulldanSum(pos.lots, lot => lot.qty);
+	const bulldanAverage = pos => (bulldanCost(pos) - pos.realized) / bulldanQty(pos);
+	const bulldanEpsilon = 1e-8;
+	const bulldanMaintenance = 0.005;
+	const bulldanLiquidation = (price, leverage) => leverage > 1 ? price * (1 - 1 / leverage + bulldanMaintenance) : null;
+	const bulldanDigits = value => Number.isInteger(value) && value >= 0 && value <= 15 ? value : null;
+
+	function bulldanAccount(p, context) {
+		const initial = p.seed || 100, feeRate = p.feePct / 100;
+		const { quote, base, quantityPrecision } = context?.info ?? {};
+		const digits = bulldanDigits(p.quantityPrecision) ?? (p.seed > 0 ? bulldanDigits(quantityPrecision) : null);
+		let cash = initial, fees = 0;
+		const buy = (pos, pct, price) => {
+			const reserved = bulldanSum(pos.lots, lot => lot.margin);
+			const available = Math.max(0, (cash - reserved) / (1 / p.leverage + feeRate));
+			const slice = pos.funding.notional * pct / 100;
+			const budget = Math.min(available, Math.max(0, pos.funding.notional - reserved * p.leverage));
+			const rawQty = Math.min(slice, budget) / price;
+			const scale = digits === null ? null : 10 ** digits;
+			const qty = scale === null ? rawQty : Math.min(Math.round(rawQty * scale), Math.floor(budget / price * scale + 1e-9)) / scale;
+			if (!(qty > 0)) return null;
+			const notional = qty * price, margin = notional / p.leverage, fee = notional * feeRate;
+			const allocation = pct * Math.min(1, notional / slice);
+			if (!(allocation > bulldanEpsilon)) return null;
+			const lot = { pct: allocation, qty, price, margin, fee, liquidation: bulldanLiquidation(price, p.leverage) };
+			cash -= fee;
+			fees += fee;
+			pos.lots.push(lot);
+			return { lot, qty, notional, margin, fee, pnl: 0 };
+		};
+		const sell = (pos, selected, fraction, price, liquidated = false) => {
+			let qty = 0, margin = 0, fee = 0, entryFee = 0, gross = 0;
+			const keep = 1 - fraction;
+			for (const lot of selected) {
+				const units = lot.qty * fraction, collateral = lot.margin * fraction;
+				qty += units;
+				margin += collateral;
+				entryFee += lot.fee * fraction;
+				fee += liquidated ? 0 : units * price * feeRate;
+				gross += liquidated ? -collateral : (price - lot.price) * units;
+				lot.pct *= keep;
+				lot.qty *= keep;
+				lot.margin *= keep;
+				lot.fee *= keep;
+			}
+			pos.lots = pos.lots.filter(lot => lot.qty > 0);
+			cash += gross - fee;
+			fees += fee;
+			return { qty, margin, notional: qty * price, fee, pnl: gross - fee - entryFee, realized: gross - fee };
+		};
+		return { initial, quote, base, digits, buy, sell, get cash() { return cash; }, get fees() { return fees; },
+			equity: (pos, close) => cash + (pos ? bulldanSum(pos.lots, lot => lot.qty * (close - lot.price)) : 0) };
+	}
+
+	function bulldanLeverageInfo(pos, p) {
+		if (p.leverage <= 1) return null;
+		const stop = pos.stop;
+		let price = null, maxLeverage = 125, unsafe = false;
+		for (const lot of pos.lots) {
+			const room = stop - Math.max(0, lot.price - stop) / 2;
+			price = Math.max(price ?? 0, lot.liquidation);
+			unsafe ||= lot.liquidation > room;
+			const denominator = 1 + bulldanMaintenance - room / lot.price;
+			if (denominator > 0) maxLeverage = Math.min(maxLeverage, Math.max(1, Math.floor(1 / denominator + 1e-9)));
+		}
+		return { price, leverage: p.leverage, caution: p.leverage > 5,
+			warning: unsafe ? `레버리지 과다: 청산가가 손절가에 너무 가까움, 최대 ${ maxLeverage }배 권장` : null,
+			maxLeverage };
+	}
+
+	function bulldanFillLabel(kind, fill, account, leverage) {
+		const money = value => `${ bulldanFormat(value, 'money') }${ account.quote ? ` ${ account.quote === 'KRW' ? '원' : account.quote }` : '' }`;
+		const quantity = `${ bulldanFormat(fill.qty, 'quantity', account.digits) }${ account.base ? ` ${ account.base }` : '개' }`;
+		if (bulldanBuyKinds.includes(kind)) return `증거금 ${ money(fill.margin) } (${ leverage }배 → ${ money(fill.notional) }, ${ quantity })`;
+		return `${ quantity } · 손익 ${ fill.pnl >= 0 ? '+' : '' }${ money(fill.pnl) }`;
+	}
+
+	function bulldanBox(s, start, end) {
+		let low = Infinity, high = -Infinity;
+		for (let i = start; i <= end; i++) {
+			low = Math.min(low, s.o[i], s.c[i]);
+			high = Math.max(high, s.o[i], s.c[i]);
+		}
+		return { low, mid: (low + high) / 2, high };
+	}
+
+	function bulldanPlan(s, p, context, marks) {
+		const simulate = context?.simulate === true;
+		const account = bulldanAccount(p, context);
+		const states = simulate ? [] : blank(s.n), equity = simulate ? blank(s.n) : null;
+		const events = [], drawMarks = [], segs = [], activeLines = new Map(), supports = [];
+		const selected = new Map(), sellOffsets = new Map();
+		for (const mark of marks) {
+			const id = bulldanSetupIds.get(mark.text);
+			if (!id || !p[bulldanEntryOption(id)]) continue;
+			if (!selected.has(mark.i)) selected.set(mark.i, []);
+			selected.get(mark.i).push({ ...mark, id });
+		}
+		// 계획의 사이클과 ATR은 기준 구현과 같은 고정 기간을 쓴다.
+		const ma25 = sma(s.c, 25), ma50 = sma(s.c, 50), ma200 = sma(s.c, 200), vol20 = p.crashStop ? sma(s.v, 20) : [];
+		let atrValue = 0;
+		const range = trueRange(s).map((tr, i) => (atrValue = i === 0 ? tr : (atrValue * 13 + tr) / 14));
+		const pct = 100 / p.planSplits, escapeFactor = 1 + 2 * p.feePct / 100 + 0.003;
+		const planContext = { closedBefore: context?.planClosedBefore };
+		const price = value => bulldanFormat(value, 'price', context?.pricePrecision);
+		let pos = null, latest = null;
+		const record = (i, kind, text, reason, fill, fields = {}) => {
+			const { qty, notional, margin, fee, pnl } = fill;
+			const event = { i, kind, text, reason, setupReason: pos.setup.reason, fill: { qty, notional, margin, fee, pnl }, ...fields };
+			if (!simulate && p.seed > 0) event.detail = bulldanFillLabel(kind, fill, account, p.leverage);
+			events.push(event);
+			if (simulate) return;
+			const buy = bulldanBuyKinds.includes(kind), offset = buy ? 28 : (sellOffsets.get(i) ?? 28);
+			if (!buy) sellOffsets.set(i, offset + 44);
+			drawMarks.push({ i, price: buy ? s.l[i] : s.h[i], dir: buy ? 1 : -1, offset,
+				text: event.detail ? `${ text } · ${ event.detail }` : text, subtitle: reason,
+				color: buy ? '#22c55e' : fields.loss ? '#ef4444' : '#3b82f6' });
+		};
+		const sell = (i, kind, text, reason, price, { lots = pos.lots, fraction = 1, loss = false, liquidated = false } = {}) => {
+			const qty = bulldanSum(lots, lot => lot.pct) * fraction;
+			const fill = account.sell(pos, lots, fraction, price, liquidated);
+			pos.realized += fill.realized;
+			record(i, kind, text, reason, fill, { qty, price, loss, closed: pos.lots.length === 0 });
+		};
+		const lineAt = (i, key, price, color, text, dash = []) => {
+			if (!Number.isFinite(price)) return;
+			const previous = activeLines.get(key);
+			if (previous?.pa === price && previous.b === i - 1 && previous.text === text) previous.b = i;
+			else {
+				if (previous?.b === i - 1) previous.b = i;
+				const seg = { a: i, b: i, pa: price, pb: price, color, text, dash, point: true };
+				activeLines.set(key, seg);
+				segs.push(seg);
+			}
+		};
+		const lines = (i, average, liquidation, goal) => {
+			if (simulate) return;
+			lineAt(i, 'stop', pos.stop, '#ef4444', '손절', [4, 4]);
+			lineAt(i, 'average', average, '#f8fafc', '');
+			lineAt(i, 'liquidation', liquidation?.price, '#a855f7', '청산가', [4, 4]);
+			lineAt(i, 'goal', goal, '#22c55e', pos.rescue ? '구조 탈출' : pos.half ? '전량 익절' : '절반 익절', [4, 4]);
+		};
+		const goal = average => pos.rescue ? average * escapeFactor : pos.entry + (pos.half ? 3 : 1.5) * pos.atr;
+		const rotationSupport = (currentATR, low, close) => {
+			let support = -Infinity;
+			for (const value of supports) {
+				if (value < pos.lowBuy - 0.5 * pos.atr && low <= value + 0.5 * currentATR && close > value) support = Math.max(support, value);
+			}
+			return Number.isFinite(support) ? support : null;
+		};
+		const nextRotation = currentATR => {
+			if (pos.filled >= p.planSplits) return null;
+			if (p.rotationWhere === 0) return { price: pos.lowBuy - 1.5 * pos.atr, support: null };
+			const support = rotationSupport(currentATR, -Infinity, Infinity);
+			return { price: support === null ? null : support + 0.5 * currentATR, support };
+		};
+		const buy = (i, kind, reason) => {
+			const close = s.c[i], fill = account.buy(pos, pct, close);
+			if (!fill) return false;
+			pos.filled++;
+			fill.lot.rotation = kind === 'rotateBuy';
+			pos.lowBuy = Math.min(pos.lowBuy, close);
+			const label = kind === 'entry' ? '매수' : '순환 매수';
+			const text = `${ label } ${ pos.filled }/${ p.planSplits }${ kind === 'entry' ? ` · ${ pos.setup.text }` : '' }`;
+			record(i, kind, text, reason, fill, { qty: fill.lot.pct, price: close, setup: pos.setup.id });
+			return true;
+		};
+
+		for (let i = 0; i < s.n; i++) {
+			if (!bulldanClosed(s, i, context) || !bulldanClosed(s, i, planContext)) continue;
+			const close = s.c[i], first = events.length;
+			const known = ma50[i] !== null && ma200[i] !== null;
+			const up = known && ma50[i] > ma200[i], down = known && ma50[i] < ma200[i];
+			if (p.rotationWhere === 1 && i >= 10) {
+				const pivot = s.l[i - 5];
+				if (s.l.slice(i - 10, i + 1).every(low => low >= pivot)) supports.push(pivot);
+			}
+			if (pos) {
+				const priorAverage = bulldanAverage(pos), priorLiquidation = bulldanLeverageInfo(pos, p);
+				// 강제 청산은 장중 저가, 계획의 손절·사이클은 종가로 판정한다.
+				const liquidated = pos.lots.filter(lot => lot.liquidation !== null && s.l[i] <= lot.liquidation);
+				for (const lot of liquidated.sort((a, b) => b.liquidation - a.liquidation)) {
+					sell(i, 'liquidation', '강제 청산', `저가 ${ price(s.l[i]) } · 차수 청산가 ${ price(lot.liquidation) } 도달 (매수가 ${ price(lot.price) })`,
+						lot.liquidation, { lots: [lot], loss: true, liquidated: true });
+				}
+				if (pos.lots.length && crossDown(ma50, ma200, i)) {
+					sell(i, 'cycle', '사이클 붕괴', `MA50 ${ price(ma50[i]) } < MA200 ${ price(ma200[i]) } · 하향 교차`, close, { loss: true });
+				}
+				else if (pos.lots.length && close < pos.stop) {
+					sell(i, 'stop', pos.half && !pos.rescue ? '본절 청산' : '최종 손절',
+						`종가 ${ price(close) } < ${ pos.stopBasis } ${ price(pos.stop) } · 하향 이탈`, close, { loss: true });
+				}
+				else if (pos.lots.length) {
+					const { atr: A, entry } = pos;
+					const recentHigh = p.crashStop ? Math.max(...s.h.slice(Math.max(0, i - 4), i + 1)) : 0;
+					const crashDrop = p.crashStop && recentHigh - close >= 3 * A;
+					const crashVolume = p.crashStop && s.o[i] - close >= 1.5 * A && vol20[i] > 0 && s.v[i] >= 2 * vol20[i];
+					const last = pos.lots.findLast(lot => lot.rotation), average = bulldanAverage(pos), escape = average * escapeFactor;
+					if (!pos.rescue && close < entry - 1.5 * A && (crashDrop || crashVolume)) {
+						const crashReason = crashDrop ? `최근 5봉 고가 ${ price(recentHigh) } 대비 ${ bulldanFormat((recentHigh - close) / A, 'multiple') } ATR 하락`
+							: `음봉 몸통 ${ bulldanFormat((s.o[i] - close) / A, 'multiple') } ATR · 거래량 평균의 ${ bulldanFormat(s.v[i] / vol20[i], 'multiple') }배`;
+						sell(i, 'crash', '급락 손절', `종가 ${ price(close) } < 진입가 −1.5 ATR(${ price(entry - 1.5 * A) }) · ${ crashReason }`, close, { loss: true });
+					}
+					else if (last && close >= last.price + A) {
+						sell(i, 'rotateSell', '순환 덜기', `최근 매수가 ${ price(last.price) } +1 ATR(${ price(last.price + A) }) · 종가 ${ price(close) } 도달`, close, { lots: [last] });
+					}
+					else if (pos.rescue && close >= escape) {
+						sell(i, 'escape', '구조 탈출', `종가 ${ price(close) } ≥ 실효 평단 ${ price(average) } × (1 + 왕복 수수료 ${ bulldanFormat(2 * p.feePct, 'percent') }% + 0.3%) = ${ price(escape) }`, close);
+					}
+					else if (pos.filled < p.planSplits && !crashDrop && !crashVolume) {
+						const wick = s.h[i] > s.l[i] ? (Math.min(s.o[i], close) - s.l[i]) / (s.h[i] - s.l[i]) : 0;
+						if (close > s.o[i] || wick > 0.5) {
+							const grid = pos.lowBuy - 1.5 * A;
+							const support = p.rotationWhere === 1 ? rotationSupport(range[i], s.l[i], close) : null;
+							if (p.rotationWhere === 0 ? s.l[i] <= grid : support !== null) {
+								const reaction = close > s.o[i] ? `양봉 ${ price(s.o[i]) } → ${ price(close) }` : `아래꼬리 ${ bulldanFormat(wick * 100, 'percent') }%`;
+								const level = p.rotationWhere === 0 ? `최저 매수가 ${ price(pos.lowBuy) } −1.5 ATR = ${ price(grid) }`
+									: `확정 전저 ${ price(support) } +0.5 ATR = ${ price(support + 0.5 * range[i]) }`;
+								if (buy(i, 'rotateBuy', `저가 ${ price(s.l[i]) } ≤ ${ level } · ${ reaction }`)) {
+									pos.rescue = true;
+									if (pos.filled === p.planSplits) {
+										const stop = p.rotationWhere === 0 ? close - 1.5 * A : support - 0.5 * range[i];
+										if (stop > pos.stop) {
+											pos.stop = stop;
+											pos.stopBasis = p.rotationWhere === 0 ? '마지막 매수가 −1.5 ATR' : '전저 −0.5 ATR';
+										}
+									}
+								}
+							}
+						}
+					}
+
+					if (pos.lots.length && !pos.rescue) {
+						const half = entry + 1.5 * A, full = entry + 3 * A;
+						if (!pos.half && s.h[i] >= half) {
+							sell(i, 'target', '익절 절반', `고가 ${ price(s.h[i]) } ≥ 진입가 ${ price(entry) } +1.5 ATR(${ price(half) }) · 본절선 ${ price(entry) }`,
+								half, { fraction: 0.5 });
+							pos.half = true;
+							pos.stop = entry;
+							pos.stopBasis = '본절선';
+						}
+						else if (pos.half && (s.h[i] >= full || (ma25[i] !== null && close < ma25[i]))) {
+							const hit = s.h[i] >= full;
+							sell(i, 'target', '익절 전량', hit ? `고가 ${ price(s.h[i]) } ≥ 진입가 +3 ATR(${ price(full) })`
+								: `종가 ${ price(close) } < MA25 ${ price(ma25[i]) } · 아래에서 마감`, hit ? full : close);
+						}
+					}
+				}
+				const holding = pos.lots.length > 0;
+				const average = holding ? bulldanAverage(pos) : priorAverage;
+				lines(i, average, holding ? bulldanLeverageInfo(pos, p) : priorLiquidation, goal(average));
+				if (!holding) pos = null;
+			}
+			else {
+				const mark = selected.get(i)?.find(candidate => up || (down && (candidate.id === 'trap' || candidate.id === 'oversold')));
+				if (mark && range[i] > 0 && close > 0 && account.cash > 0) {
+					const budget = account.cash * (p.budgetPct / 100) * p.leverage;
+					pos = { entry: close, atr: range[i], stop: close - 8 * range[i], stopBasis: '초기 지지(진입가 −8 ATR)',
+						funding: { notional: budget, margin: budget / p.leverage, seed: account.cash, quote: account.quote },
+						setup: { id: mark.id, text: mark.text, reason: mark.reason }, lots: [], filled: 0, lowBuy: close, realized: 0, half: false, rescue: false };
+					if (buy(i, 'entry', `${ mark.reason } · MA50 ${ price(ma50[i]) } ${ up ? '>' : '<' } MA200 ${ price(ma200[i]) }`)) {
+						activeLines.clear();
+						lines(i, close, bulldanLeverageInfo(pos, p), goal(close));
+					}
+					else pos = null;
+				}
+			}
+			if (simulate && context.closeAtEnd !== false && i === s.n - 1 && pos) {
+				sell(i, 'end', '기간 종료 청산', `마지막 마감봉 종가 ${ price(close) }`, close);
+				pos = null;
+			}
+			const average = pos ? bulldanAverage(pos) : null;
+			const stopLoss = pos && p.seed > 0 ? Math.max(0, bulldanCost(pos) - bulldanQty(pos) * pos.stop) : null;
+			const funding = stopLoss === null ? null : { ...pos.funding, stopLoss, stopPct: stopLoss / pos.funding.seed * 100 };
+			latest = { close, cycle: up ? '상승' : down ? '하락' : '중립', ma50: ma50[i], leverageCaution: p.leverage > 5 ? p.leverage : null,
+				position: pos ? { qty: bulldanQty(pos), remaining: bulldanSum(pos.lots, lot => lot.pct), average, stop: pos.stop, atr: pos.atr, funding,
+					filled: pos.filled, splits: p.planSplits, rescue: pos.rescue, half: pos.half, goal: goal(average),
+					escape: average * escapeFactor, nextRotation: nextRotation(range[i]), setup: pos.setup, liquidation: bulldanLeverageInfo(pos, p) } : null, actions: events.slice(first) };
+			if (simulate) equity[i] = account.equity(pos, close);
+			else states[i] = latest;
+		}
+		return { states, events, latest, marks: drawMarks, segs, ...(simulate ? { equity, initial: account.initial, fees: account.fees } : {}) };
+	}
+
 	function bulldanCalc(s, params, context) {
 		const p = bulldanSettings(params), ma = {};
 		for (const n of [7, 25, 50, 100, 200]) ma[`ma${ n }`] = movingBy(p.type, s, s.c, p[`ma${ n }`]);
 		ma.vwma = volumeAverage(s, s.c, p.vwma);
-		const base = ma[p.base === 0 ? 'vwma' : `ma${ [25, 50, 100, 200].includes(p.base) ? p.base : 50 }`];
+		const baseKey = p.base === 0 ? 'vwma' : `ma${ [25, 50, 100, 200].includes(p.base) ? p.base : 50 }`;
+		const base = ma[baseKey], baseLabel = baseKey === 'vwma' ? `VWMA${ p.vwma }` : `MA${ p[baseKey] }`;
 		const strength = rsi(s.c, p.rsiLen), range = atr(s, p.atrLen), fast = atr(s, p.atrFast), slow = atr(s, p.atrSlow), vol = sma(s.v, p.volLen);
 		const lows = pivots(s.l, p.left, p.right, false), highs = pivots(s.h, p.left, p.right, true);
 		const marks = [], lowPoints = [], highPoints = [], usedLow = new Set(), usedHigh = new Set(), crosses = [];
 		let lastGap = -Infinity, lastCrash = -Infinity, lastCross = -Infinity, pistolUsed = false, lUsed = false, osUsed = false, wickUsed = false, pullCount = 0, touching = false, chopped = false, squeezeRun = 0;
-		const mark = (i, text, warning = false) => marks.push({ i, price: warning ? s.h[i] : s.l[i], dir: warning ? -1 : 1, text, color: warning ? '#9ca3af' : 'up' });
+		const price = value => bulldanFormat(value, 'price', context?.pricePrecision);
+		const mark = (i, text, reason) => {
+			const item = { i, price: reason ? s.l[i] : s.h[i], dir: reason ? 1 : -1, text, color: reason ? 'up' : '#9ca3af' };
+			if (reason) {
+				const id = bulldanSetupIds.get(text);
+				item.reason = `${ text }: ${ reason }${ p[bulldanEntryOption(id)] ? '' : ' (자동 계획 진입에는 안 씀)' }`;
+			}
+			marks.push(item);
+		};
 		const minLow = (a, b) => { let value = Infinity; for (let j = Math.max(0, a); j <= b; j++) value = Math.min(value, s.l[j]); return value; };
 		for (let i = 0; i < s.n; i++) {
 			if (!bulldanClosed(s, i, context)) continue;
@@ -3153,10 +3525,14 @@ window.ChartDeskIndicators = (() => {
 				const trap = lowPoints.findLast(at => !usedLow.has(at) && strength[at] !== null && s.l[i] < s.l[at] && s.c[i] > s.l[at] && strength[i] > strength[at]);
 				if (trap !== undefined) {
 					usedLow.add(trap);
-					if (p.trap) mark(i, strength.slice(Math.max(0, i - p.strongBars + 1), i + 1).some(value => value !== null && value <= p.os2) ? '트랩★' : '트랩');
+					if (p.trap) {
+						const recentRsi = strength.slice(Math.max(0, i - p.strongBars + 1), i + 1).reduce((min, value) => Math.min(min, value ?? Infinity), Infinity);
+						const strong = recentRsi <= p.os2;
+						mark(i, strong ? '트랩★' : '트랩', `전저 ${ price(s.l[trap]) } → 저가 ${ price(s.l[i]) } 이탈 뒤 종가 ${ price(s.c[i]) } 회복, RSI ${ bulldanFormat(strength[trap], 'rsi') } → ${ bulldanFormat(strength[i], 'rsi') }${ strong ? ` · 최근 RSI ${ bulldanFormat(recentRsi, 'rsi') } ≤ ${ bulldanFormat(p.os2, 'rsi') }` : '' } — 베어트랩`);
+					}
 				}
 				const bull = highPoints.findLast(at => !usedHigh.has(at) && strength[at] !== null && s.h[i] > s.h[at] && s.c[i] < s.h[at] && strength[i] < strength[at]);
-				if (bull !== undefined) { usedHigh.add(bull); if (p.warnings && p.short) mark(i, '불트랩', true); }
+				if (bull !== undefined) { usedHigh.add(bull); if (p.warnings && p.short) mark(i, '불트랩'); }
 			}
 			const cycle = ma.ma50[i] !== null && ma.ma200[i] !== null && ma.ma50[i] > ma.ma200[i];
 			const trendAllowed = !p.cycle || cycle;
@@ -3165,11 +3541,16 @@ window.ChartDeskIndicators = (() => {
 			const touch = base[i] !== null && s.l[i] <= base[i] * (1 + p.touch / 100) && s.c[i] > base[i];
 			if (range[i] > 0 && base[i] !== null && (s.h[i] - base[i]) / range[i] >= p.pistolGap) lastGap = i;
 			if (!squeeze) pistolUsed = false;
-			if (i >= 2 * p.riseBars - 1 && squeeze && minLow(i - p.riseBars + 1, i) > minLow(i - 2 * p.riseBars + 1, i - p.riseBars)
-				&& i - lastGap < p.pistolLookback && slope && touch && trendAllowed && !pistolUsed) {
-				pistolUsed = true; if (p.pistol) mark(i, '권총');
+			if (i >= 2 * p.riseBars - 1 && squeeze && i - lastGap < p.pistolLookback && slope && touch && trendAllowed && !pistolUsed) {
+				const older = minLow(i - 2 * p.riseBars + 1, i - p.riseBars), newer = minLow(i - p.riseBars + 1, i);
+				if (newer > older) {
+					pistolUsed = true;
+					if (p.pistol) mark(i, '권총', `급등 ${ bulldanFormat((s.h[lastGap] - base[lastGap]) / range[lastGap], 'multiple') } ATR 뒤 저점 ${ price(older) } → ${ price(newer) }, 단기/장기 ATR ${ bulldanFormat(fast[i] / slow[i], 'ratio') } < ${ bulldanFormat(p.squeezeRatio, 'ratio') } — 상승 중인 ${ baseLabel } ${ price(base[i]) } 재확인`);
+				}
 			}
-			if ((ma.ma50[i] !== null && ma.ma200[i] !== null && ma.ma50[i] < ma.ma200[i]) || (ma.ma200[i] !== null && range[i] !== null && s.c[i] < ma.ma200[i] - p.crashGap * range[i])) lastCrash = i;
+			if ((ma.ma50[i] !== null && ma.ma200[i] !== null && ma.ma50[i] < ma.ma200[i]) || (ma.ma200[i] !== null && range[i] !== null && s.c[i] < ma.ma200[i] - p.crashGap * range[i])) {
+				lastCrash = i;
+			}
 			const trio = [ma.ma25[i], ma.ma50[i], ma.ma100[i]], valid = trio.every(value => value !== null), top = valid ? Math.max(...trio) : null;
 			const converged = valid && s.c[i] > 0 && (top - Math.min(...trio)) / s.c[i] <= p.converge / 100;
 			if (!converged || (valid && s.c[i] < Math.min(...trio))) lUsed = false;
@@ -3177,42 +3558,51 @@ window.ChartDeskIndicators = (() => {
 				&& s.c[i - 1] <= Math.max(ma.ma25[i - 1], ma.ma50[i - 1], ma.ma100[i - 1])) lastCross = i;
 			if (converged && i - lastCrash < p.lLookback && i > lastCross && i - lastCross <= p.retestBars && i >= p.slopeBars
 				&& ma.ma50[i - p.slopeBars] !== null && ma.ma50[i] >= ma.ma50[i - p.slopeBars] && s.l[i] <= top * (1 + p.touch / 100) && s.c[i] > top && !lUsed) {
-				lUsed = true; if (p.lshape) mark(i, 'ㄴ자');
+				lUsed = true;
+				if (p.lshape) mark(i, 'ㄴ자', `급락 조건 ${ i === lastCrash ? '이번 봉' : `${ i - lastCrash }봉 전` }, 이평 3개 이격 ${ bulldanFormat((top - Math.min(...trio)) / s.c[i] * 100, 'percent') }% ≤ ${ bulldanFormat(p.converge, 'percent') }%, 상단 ${ price(top) }, ${ i - lastCross }봉 만에 재접근 — 저가 ${ price(s.l[i]) }, 종가 ${ price(s.c[i]) }`);
 			}
-			const wick = s.h[i] > s.l[i] && (Math.min(s.o[i], s.c[i]) - s.l[i]) / (s.h[i] - s.l[i]) >= p.wickRatio;
+			const wickShare = s.h[i] > s.l[i] ? (Math.min(s.o[i], s.c[i]) - s.l[i]) / (s.h[i] - s.l[i]) : 0;
+			const wick = s.h[i] > s.l[i] && wickShare >= p.wickRatio;
 			if (strength[i] === null || strength[i] > p.os1) osUsed = false;
 			else if (!osUsed && s.c[i] > s.o[i] && (wick || (vol[i] > 0 && s.v[i] >= vol[i] * p.oversoldVol))) {
-				osUsed = true; if (p.oversold) mark(i, strength[i] <= p.os2 ? '과매도2' : '과매도');
+				osUsed = true;
+				const strong = strength[i] <= p.os2;
+				if (p.oversold) mark(i, strong ? '과매도2' : '과매도', `RSI ${ bulldanFormat(strength[i], 'rsi') }(기준 ${ bulldanFormat(strong ? p.os2 : p.os1, 'rsi') } 이하), 양봉 + ${ wick ? `아래꼬리 ${ bulldanFormat(wickShare * 100, 'percent') }%` : `거래량 평균의 ${ bulldanFormat(s.v[i] / vol[i], 'multiple') }배` } — 과매도 반등 시도`);
 			}
 			if (base[i] !== null && s.c[i] < base[i]) { pullCount = 0; touching = false; }
 			if (touch && !touching && i > 0 && base[i - 1] !== null && s.c[i - 1] > base[i - 1] && slope && trendAllowed && s.v[i] < s.v[i - 1] && pullCount < p.pullbackMax) {
-				pullCount++; if (p.pullback) mark(i, '눌림');
+				pullCount++;
+				if (p.pullback) mark(i, '눌림', `상승 ${ baseLabel } ${ price(base[i - p.slopeBars]) } → ${ price(base[i]) }, 저가 ${ price(s.l[i]) } 터치 · 거래량 ${ bulldanFormat(s.v[i], 'volume') } < 직전 ${ bulldanFormat(s.v[i - 1], 'volume') } — ${ pullCount }번째 지지 확인`);
 			}
 			touching = touch;
 			if (ma.ma25[i] !== null && s.c[i] > ma.ma25[i]) wickUsed = false;
 			if (!wickUsed && ma.ma25[i] !== null && s.c[i] < ma.ma25[i] && vol[i] > 0 && s.v[i] >= vol[i] * p.volMult && wick) {
-				wickUsed = true; if (p.wick) mark(i, '꼬리');
+				wickUsed = true;
+				if (p.wick) mark(i, '꼬리', `종가 ${ price(s.c[i]) } < MA${ p.ma25 } ${ price(ma.ma25[i]) }, 아래꼬리 ${ bulldanFormat(wickShare * 100, 'percent') }% · 거래량 평균의 ${ bulldanFormat(s.v[i] / vol[i], 'multiple') }배 — 아래에서 매수세가 받아냄`);
 			}
 			if (p.breakout && squeezeRun >= p.squeezeBars && i >= p.squeezeBars && trendAllowed && s.c[i] > s.o[i] && ma.vwma[i] !== null && s.c[i] > ma.vwma[i]) {
 				const start = i - p.squeezeBars, middle = start + Math.floor(p.squeezeBars / 2);
 				let high = -Infinity; for (let j = start; j < i; j++) high = Math.max(high, s.h[j]);
-				if (s.c[i] > high && minLow(middle, i - 1) > minLow(start, middle - 1)) mark(i, '돌파');
+				const older = minLow(start, middle - 1), newer = minLow(middle, i - 1);
+				if (s.c[i] > high && newer > older) mark(i, '돌파', `${ squeezeRun }봉 수렴 뒤 저점 ${ price(older) } → ${ price(newer) }, 종가 ${ price(s.c[i]) } > 전고 ${ price(high) }·VWMA${ p.vwma } ${ price(ma.vwma[i]) } — 양봉 돌파`);
 			}
 			squeezeRun = squeeze ? squeezeRun + 1 : 0;
-			if (p.warnings && cycle && strength[i] !== null && strength[i] >= p.ob2 && i > 0 && strength[i - 1] !== null && strength[i - 1] < p.ob2) mark(i, '숏주의', true);
+			if (p.warnings && cycle && strength[i] !== null && strength[i] >= p.ob2 && i > 0 && strength[i - 1] !== null && strength[i - 1] < p.ob2) mark(i, '숏주의');
 			crosses.push(Number(crossUp(s.c, ma.ma25, i) || crossDown(s.c, ma.ma25, i)) + Number(crossUp(s.c, ma.ma50, i) || crossDown(s.c, ma.ma50, i)));
 			const chop = i >= p.chopBars - 1 && crosses.slice(-p.chopBars).reduce((a, b) => a + b, 0) >= p.chopCount;
-			if (chop && !chopped && p.warnings) mark(i, '횡보', true);
+			if (chop && !chopped && p.warnings) mark(i, '횡보');
 			chopped = chop;
 		}
 		const segs = [];
 		if (p.showBoxes && s.n >= 2) {
 			const end = s.n - 1, start = Math.max(0, s.n - p.boxBars);
-			let low = Infinity, high = -Infinity;
-			for (let i = start; i <= end; i++) { low = Math.min(low, s.o[i], s.c[i]); high = Math.max(high, s.o[i], s.c[i]); }
+			const { low, high } = bulldanBox(s, start, end);
 			if (high > low) for (const level of [-3, -2, -1, 0, 0.5, 1, 2, 3, 4]) segs.push({ a: start, b: end, pa: low + level * (high - low), pb: low + level * (high - low), color: level === 0.5 ? '#4b5563' : '#9ca3af', dash: [4, 4] });
 		}
-		return { ...ma, $signalMarks: marks, $draw: { marks: marks.slice(-300), segs } };
+		const latestSetup = marks.findLast(mark => mark.reason) ?? null;
+		if (!p.plan) return { ...ma, $signalMarks: marks, $bulldanSetup: latestSetup, $draw: { marks: marks.slice(-300), segs } };
+		const plan = bulldanPlan(s, p, context, marks);
+		return { ...ma, $signalMarks: marks, $bulldanSetup: latestSetup, $plan: plan, $draw: { marks: [...marks.slice(-300), ...plan.marks], segs: [...segs, ...plan.segs] } };
 	}
 	function bulldanRsiCalc(s, params, context) {
 		const p = bulldanSettings(params), value = rsi(s.c, p.rsiLen);
@@ -3225,7 +3615,9 @@ window.ChartDeskIndicators = (() => {
 	customDefs.unshift(
 		custom('bulldan', '불장단타왕', 'Bulldan Trading Set', '불장단타왕', '불장 단타왕 이평 rsi 트랩 권총 눌림', '불장단타왕 공개 강의', true, 'price', bulldanParams,
 			[...[7, 25, 50, 100, 200].map((n, i) => line(`ma${ n }`, `${ n }선`, ['#a855f7', '#f97316', '#22c55e', '#38bdf8', '#ef4444'][i], { width: n === 50 || n === 200 ? 2 : 1 })), line('vwma', 'VWMA', '#e5e7eb')], bulldanCalc,
-			shapes({ group: 'personal', compactLegend: true, companions: [['showRsi', 'bulldanRsi'], ['showProfile', 'vpsr']], signals: bulldanEntries.map(([id, ...texts]) => [id, `불장단타왕: ${ texts[0] } 매수`, (out, s) => bulldanMarkHits(out, s.n, texts)]) })),
+			shapes({ group: 'personal', compactLegend: true, signalDetail: bulldanSignalDetail, companions: [['showRsi', 'bulldanRsi'], ['showProfile', 'vpsr']], signals: [
+				...bulldanEntries.map(([id, ...texts]) => [id, `불장단타왕: ${ texts[0] } 매수`, (out, s) => bulldanMarkHits(out, s.n, texts)]), ...bulldanPlanSignals,
+			] })),
 		custom('bulldanRsi', '불장단타왕 RSI (세트)', 'Bulldan RSI', '불장단타왕 RSI', '불장 rsi 다이버전스', '불장단타왕 공개 강의', false, 'osc', bulldanRsiParams,
 			[line('rsi', 'RSI', '#9ca3af', { width: 2 })], bulldanRsiCalc, shapes({ group: 'personal', setOnly: true, compactLegend: true, paneDraw: true, levels: params => {
 				const p = bulldanSettings(params);
@@ -3252,8 +3644,42 @@ window.ChartDeskIndicators = (() => {
 		return s;
 	}
 
+	/** 시간 오름차순으로 받은 마감봉을 실제 금액으로 시뮬레이션한다. */
+	function bulldanPlanSimulate(bars, params = {}) {
+		const plan = bulldanCalc(source(bars), params, { simulate: true, closeAtEnd: params?.closeAtEnd, pricePrecision: params?.pricePrecision }).$plan;
+		const initialSeed = plan?.initial ?? (bulldanSettings(params).seed || 100);
+		const equity = plan?.equity ?? new Array(bars.length).fill(initialSeed);
+		const trades = [];
+		let open = null;
+		const events = (plan?.events ?? []).map(event => {
+			const time = bars[event.i].time;
+			const { qty = 0, margin = 0, notional = 0, fee = 0, pnl = 0 } = event.fill ?? {};
+			if (event.kind === 'entry') open = { entryIndex: event.i, entryTime: time, entryPrice: event.price, setup: event.setup, setupReason: event.reason, pnl: 0, fees: 0 };
+			if (open) {
+				open.pnl += pnl;
+				open.fees += fee;
+				if (event.closed) {
+					trades.push({ ...open, exitIndex: event.i, exitTime: time, exitPrice: event.price, holdBars: event.i - open.entryIndex, reason: event.text, detail: event.reason });
+					open = null;
+				}
+			}
+			return { i: event.i, time, type: event.kind, pct: event.qty, qty, price: event.price, pnl, label: event.text, reason: event.reason, margin, notional, fee, closed: event.closed === true };
+		});
+		let peak = initialSeed, maxDrawdownPct = 0;
+		for (const value of equity) {
+			peak = Math.max(peak, value);
+			maxDrawdownPct = Math.max(maxDrawdownPct, (1 - value / peak) * 100);
+		}
+		const wins = trades.filter(trade => trade.pnl > 0), loss = -bulldanSum(trades.filter(trade => trade.pnl < 0), trade => trade.pnl);
+		const gain = bulldanSum(wins, trade => trade.pnl), netPnl = (equity.at(-1) ?? initialSeed) - initialSeed;
+		const stats = { trades: trades.length, winRate: trades.length ? wins.length / trades.length : 0, netPnl, netPct: netPnl / initialSeed * 100,
+			maxDrawdownPct, profitFactor: loss ? gain / loss : gain ? Infinity : 0,
+			avgHoldBars: trades.length ? bulldanSum(trades, trade => trade.holdBars) / trades.length : 0, fees: plan?.fees ?? 0 };
+		return { initialSeed, events, trades, equity, stats, open: open ? { ...plan.latest.position, ...open } : null };
+	}
+
 	const all = [...defs, ...moreDefs, ...customDefs];
 	for (const def of all) def.group ??= 'tech';
 
-	return { defs: all, byId: new Map(all.map(def => [def.id, def])), source };
+	return { defs: all, byId: new Map(all.map(def => [def.id, def])), source, bulldanPlanSimulate, bulldanFormat, bulldanAlertKinds, bulldanAlertMask, bulldanAlertSetups, bulldanHistoryLength };
 })();

@@ -677,7 +677,9 @@ input[type="color"]::-webkit-color-swatch { border: 0; border-radius: 3px; }
 }
 
 .toast {
-	max-width: 340px;
+	max-width: min(340px, calc(100vw - 24px));
+	white-space: pre-line;
+	overflow-wrap: anywhere;
 	padding: 9px 13px;
 	background: var(--panel-2);
 	border: 1px solid var(--border);
@@ -908,10 +910,18 @@ input[type="color"]::-webkit-color-swatch { border: 0; border-radius: 3px; }
 
 /* 알림 만들기 */
 .popover.alert-editor { width: 400px; max-width: calc(100vw - 16px); }
-.popover .alert-tabs { margin-bottom: 8px; }
-.popover .alert-tabs button { flex: 1; }
+.popover .alert-tabs { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); margin-bottom: 8px; }
+.popover .alert-tabs button { white-space: normal; }
 .popover .alert-body > input[type="number"] { width: 100%; padding: 6px 9px; }
 .popover .alert-body .field select { width: auto; max-width: 260px; }
+.recommendation-checks { min-width: 0; margin: 8px 0; padding: 4px 8px 6px; border: 1px solid var(--border); border-radius: var(--radius); }
+.recommendation-checks legend { padding: 0 4px; color: var(--muted); font-size: 12px; }
+.recommendation-options { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 5px 8px; }
+.alert-check { display: flex; align-items: center; gap: 5px; font-size: 12px; }
+.recommendation-symbol { max-width: 75%; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+@media (max-width: 380px) {
+	.popover .alert-tabs { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+}
 .alert-what { font-size: 12px; color: var(--muted); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; max-width: 140px; }
 
 /* 조건 편집기 */

@@ -177,7 +177,7 @@
 		const merged = {};
 		for (const param of def.params) {
 			const value = Number(params?.[param.k]);
-			merged[param.k] = Number.isFinite(value) && value >= param.min ? value : param.def;
+			merged[param.k] = Number.isFinite(value) && value >= param.min ? Math.min(param.max ?? Infinity, value) : param.def;
 		}
 		return merged;
 	}
@@ -528,14 +528,16 @@
 	const BASIS_FRESH_MS = 5 * 60 * 1000;
 
 	/** 위 주기의 봉. 받는 중이면 loading, 받지 못했으면 source가 null이다. 다 받으면 onReady를 부른다. */
-	function basisFor(symbol, interval, onReady) {
+	function basisFor(symbol, interval, onReady, minimum = 0) {
 		const key = `${ symbol }|${ interval }`;
 		let entry = basisBars.get(key);
-		if (!entry || (!entry.loading && Date.now() - entry.at > BASIS_FRESH_MS)) {
-			entry = { at: Date.now(), loading: true, source: entry?.source ?? null, bars: entry?.bars ?? null, waiting: new Set() };
+		if (!entry || (!entry.loading && (entry.minimum < minimum || Date.now() - entry.at > BASIS_FRESH_MS))) {
+			entry = { at: Date.now(), loading: true, minimum: Math.max(minimum, entry?.minimum ?? 0), source: entry?.source ?? null, bars: entry?.bars ?? null, waiting: new Set() };
 			const current = entry;
 			basisBars.set(key, current);
-			loadBars(symbol, interval)
+			const history = current.minimum ? recommendationHistory.get(key) : null;
+			const known = history ? mergeCandleHistory(history, current.bars ?? []) : current.bars;
+			(current.minimum ? loadBulldanHistory(symbol, interval, current.minimum, known) : loadBars(symbol, interval))
 				.then(({ bars }) => {
 					current.source = IND.source(bars);
 					current.bars = bars;
@@ -615,6 +617,36 @@
 		return { bars, precision: result.precision ?? precisionOf(bars) };
 	}
 
+	// 최신 공급원 봉을 같은 시각의 캐시보다 우선하고, 차트에서 이미 받은 과거 봉은 그대로 이용한다.
+	function mergeCandleHistory(older, recent) {
+		const byTime = new Map(older.map(bar => [bar.time, bar]));
+		for (const bar of recent) byTime.set(bar.time, bar);
+		return [...byTime.values()].sort((a, b) => a.time - b.time);
+	}
+
+	async function loadBulldanHistory(symbol, interval, minimum, known = []) {
+		const { bars: recent, precision } = await loadBars(symbol, interval);
+		let bars = mergeCandleHistory(known ?? [], recent);
+		const { provider } = PROV.resolve(symbol);
+		if (!provider.noPaging) {
+			// 공급원당 페이지 크기가 다르므로 실제로 받은 봉 수로 판단한다.
+			while (bars.length && bars.length < minimum) {
+				const first = bars[0].time;
+				let older;
+				try {
+					const page = await loadBars(symbol, interval, (first - TZ_OFFSET) * 1000 - 1);
+					older = page.bars.filter(bar => bar.time < first);
+				}
+				catch {
+					break;
+				}
+				if (!older.length) break;
+				bars = older.concat(bars);
+			}
+		}
+		return { bars, precision };
+	}
+
 	function heikinAshi(bars) {
 		const out = [];
 		for (const bar of bars) {
@@ -662,6 +694,46 @@
 	}
 
 	const formatPercent = value => `${ value >= 0 ? '+' : '' }${ value.toFixed(2) }%`;
+
+	function formatBulldanPlan(plan, precision, latestSetup) {
+		if (!plan) return latestSetup ? `최근 타점 · ${ latestSetup.reason }` : '';
+		const { close, cycle, ma50, position, actions } = plan;
+		const { bulldanFormat } = IND;
+		const price = value => bulldanFormat(value, 'price', precision);
+		const percent = value => `${ bulldanFormat(value, 'percent') }%`;
+		const level = value => {
+			if (close <= 0) return price(value);
+			const change = (value / close - 1) * 100;
+			return `${ price(value) }(${ change >= 0 ? '+' : '' }${ percent(change) })`;
+		};
+		const parts = [];
+		if (actions.length) parts.push(`지금: ${ actions.map(action => {
+			return [action.text, action.kind === 'entry' ? null : action.reason, action.detail].filter(Boolean).join(' · ');
+		}).join(' / ') }`);
+		if (position) {
+			parts.push('보유 중', `진입 이유: ${ position.setup.reason }`,
+				`${ position.rescue ? '구조 중' : '분할' } ${ position.filled }/${ position.splits }`,
+				`남은 ${ percent(position.remaining) }`, `실효 평단 ${ price(position.average) }`,
+				`${ position.rescue ? '탈출가' : position.half ? '전량 익절가' : '절반 익절가' } ${ level(position.goal) }`, `손절 ${ level(position.stop) }`);
+			const funding = position.funding;
+			if (funding) {
+				const unit = funding.quote === 'KRW' ? '원' : funding.quote;
+				const amount = value => `${ bulldanFormat(value, 'money') }${ unit ? ` ${ unit }` : '' }`;
+				parts.push(`계획 전체: 증거금 ${ amount(funding.margin) } / 포지션 ${ amount(funding.notional) }`,
+					`보유분 손절 예상 -${ amount(funding.stopLoss) }(시드 -${ percent(funding.stopPct) })`);
+			}
+			const liquidation = position.liquidation;
+			if (liquidation?.price != null) parts.push(`청산가(근사) ${ level(liquidation.price) }`);
+			if (liquidation?.warning) parts.push(liquidation.warning);
+		}
+		else {
+			parts.push('대기', `사이클 ${ cycle }`);
+			if (ma50 !== null) parts.push(`MA50 ${ level(ma50) }`);
+		}
+		if (latestSetup && latestSetup.reason !== position?.setup.reason) parts.push(`최근 타점 · ${ latestSetup.reason }`);
+		if (plan.leverageCaution) parts.push(`${ plan.leverageCaution }배 설정 주의`);
+		return parts.join(' · ');
+	}
 
 	function cssColors() {
 		const style = getComputedStyle(document.documentElement);
@@ -800,7 +872,7 @@
 	}
 
 	/** 종목 검색 창. 줄을 누르면 onPick으로 넘기고, 별을 누르면 창을 닫지 않고 관심종목에 넣거나 뺀다. */
-	function openSymbolPicker(anchor, onPick, initial = '') {
+	function openSymbolPicker(anchor, onPick, initial = '', onBack = null) {
 		const input = el('input', { type: 'text', placeholder: '종목 검색 (예: BTC, 비트코인, 삼성전자, AAPL, 코스피, 달러)', spellcheck: 'false' });
 		const tabs = el('div', { class: 'chips' });
 		const exchanges = el('div', { class: 'chips' });
@@ -820,6 +892,8 @@
 		const remember = (item) => {
 			state.symbolMeta[item.id] = { display: item.display, name: item.name, type: item.type, exch: item.exch };
 			if (item.base) state.symbolMeta[item.id].base = item.base;
+			if (item.quote) state.symbolMeta[item.id].quote = item.quote;
+			if (Number.isInteger(item.quantityPrecision)) state.symbolMeta[item.id].quantityPrecision = item.quantityPrecision;
 		};
 		const pick = (item) => {
 			remember(item);
@@ -966,7 +1040,8 @@
 		input.value = initial;
 		render();
 		openPopover(anchor, input, tabs, exchanges, total, options,
-			el('p', { class: 'hint', text: '줄을 누르면 차트에 바로 띄웁니다. ☆는 관심종목에 넣거나 뺍니다. 차트 화면에서 글자를 치거나 / 를 눌러도 이 창이 열립니다.' }));
+			onBack ? el('button', { class: 'text-btn', text: '알림으로 돌아가기', onclick: onBack })
+				: el('p', { class: 'hint', text: '줄을 누르면 차트에 바로 띄웁니다. ☆는 관심종목에 넣거나 뺍니다. 차트 화면에서 글자를 치거나 / 를 눌러도 이 창이 열립니다.' }));
 		input.focus();
 		if (initial) input.dispatchEvent(new Event('input'));
 		for (const provider of PROV.list) {
@@ -1365,7 +1440,10 @@
 	}
 
 	function alertText(alert) {
-		if (alert.kind === 'cond') return `${ intervalLabel(alert.interval) }봉 · ${ RULES.describe(alert.cond) }`;
+		if (alert.kind === 'cond') {
+			const frame = `${ intervalLabel(alert.interval) }봉`;
+			return RULES.isBulldanAlert(alert.cond) ? RULES.describe(alert.cond, frame) : `${ frame } · ${ RULES.describe(alert.cond) }`;
+		}
 		if (alert.kind === 'drawing') return drawingAlertText(alert);
 		return `${ formatPrice(alert.price) } ${ alert.direction === 'above' ? '이상' : '이하' }`;
 	}
@@ -1414,7 +1492,36 @@
 
 	// 지표 조건 알림: 봉이 마감된 뒤 그 주기의 봉을 받아 조건을 계산한다. 다음 봉이 마감될 때까지는 다시 받지 않는다.
 	const nextCondCheck = new Map();
+	const recommendationHistory = new Map();
 	let checkingConds = false;
+
+	async function loadRecommendedAlertBars(symbol, interval, alerts) {
+		const key = `${ symbol }|${ interval }`;
+		const extended = state.extended;
+		const minimum = Math.max(...alerts.map(alert => IND.bulldanHistoryLength(alert.cond.params)));
+		const matching = panes.filter(pane => !pane.replay && pane.loadedBarsKey === key);
+		const basis = basisBars.get(key);
+		let known = recommendationHistory.get(key) ?? [];
+		if (basis?.bars) known = mergeCandleHistory(known, basis.bars);
+		for (const pane of matching) known = mergeCandleHistory(known, pane.bars);
+		const loaded = await loadBulldanHistory(symbol, interval, minimum, known);
+		if (extended !== state.extended && PROV.resolve(symbol).provider.sessions) throw new Error('거래 시간대 설정 변경');
+		const closedBefore = Date.now() / 1000 + TZ_OFFSET - INTERVAL_SECONDS[interval];
+		recommendationHistory.set(key, loaded.bars);
+		for (const pane of matching) {
+			if (!pane.dead && !pane.replay && pane.loadedBarsKey === key) pane.alignAlertHistory(loaded.bars, closedBefore);
+		}
+		if (basis && !basis.loading && basisBars.get(key) === basis) {
+			basis.bars = loaded.bars;
+			basis.source = IND.source(loaded.bars);
+			basis.at = Date.now();
+			basis.minimum = Math.max(basis.minimum, minimum);
+			for (const pane of panes) {
+				if (!pane.replay && pane.cfg.symbol === symbol && pane.inds.some(ind => ind.def.id === 'bulldan' && pane.frameOf(ind) === interval)) pane.basisReady?.();
+			}
+		}
+		return loaded;
+	}
 
 	async function checkCondAlerts() {
 		if (checkingConds) return;
@@ -1422,41 +1529,52 @@
 		let changed = false;
 		try {
 			const groups = new Map();
+			const recommending = new Set();
 			for (const alert of state.alerts) {
 				if (!alert.active || alert.kind !== 'cond') continue;
 				const key = `${ alert.symbol }|${ alert.interval }`;
 				if (!groups.has(key)) groups.set(key, []);
 				groups.get(key).push(alert);
+				if (RULES.isBulldanAlert(alert.cond)) recommending.add(key);
 			}
+			for (const key of recommendationHistory.keys()) if (!recommending.has(key)) recommendationHistory.delete(key);
 			for (const [key, alerts] of groups) {
 				const now = Date.now() / 1000 + TZ_OFFSET;
 				if ((nextCondCheck.get(key) ?? 0) > now) continue;
 				const { symbol, interval } = alerts[0];
 				const seconds = INTERVAL_SECONDS[interval];
-				let bars;
+				let bars, precision;
 				try {
-					bars = (await loadBars(symbol, interval)).bars;
+					const loaded = recommending.has(key)
+						? await loadRecommendedAlertBars(symbol, interval, alerts.filter(alert => RULES.isBulldanAlert(alert.cond)))
+						: await loadBars(symbol, interval);
+					({ bars, precision } = loaded);
 				}
 				catch {
 					nextCondCheck.set(key, now + 60);
 					continue;
 				}
 				if (bars.length < 3) continue;
-				const last = bars[bars.length - 1];
+				const last = bars[bars.length - 1], checkedAt = Date.now() / 1000 + TZ_OFFSET;
 				// 아직 진행 중인 봉은 빼고, 마감된 봉으로만 판단한다.
-				const closed = last.time + seconds > now ? bars.slice(0, -1) : bars;
-				nextCondCheck.set(key, (last.time + seconds > now ? last.time + seconds : now + seconds) + 3);
-				const run = RULES.evaluator(closed, { tzOffset: TZ_OFFSET, symbol, interval, info: symbolInfo(symbol) });
+				const closed = last.time + seconds > checkedAt ? bars.slice(0, -1) : bars;
+				nextCondCheck.set(key, (last.time + seconds > checkedAt ? last.time + seconds : checkedAt + seconds) + 3);
+				const run = RULES.evaluator(closed, { tzOffset: TZ_OFFSET, symbol, interval, info: symbolInfo(symbol), pricePrecision: precision });
 				const index = closed.length - 1;
 				const barTime = closed[index].time;
 				for (const alert of alerts) {
-					if (alert.checked === barTime) continue;
+					if (!alert.active || !state.alerts.includes(alert) || alert.checked === barTime) continue;
 					alert.checked = barTime;
 					changed = true;
 					// 알림을 만들기 전에 마감된 봉에서는 울리지 않는다.
 					const closedAt = (barTime + seconds - TZ_OFFSET) * 1000;
 					if (closedAt <= alert.createdAt) continue;
-					if (run.truth(alert.cond)[index]) fire(alert, `${ intervalLabel(interval) }봉 · ${ RULES.describe(alert.cond) } (종가 ${ formatPrice(closed[index].close) })`);
+					if (run.truth(alert.cond)[index]) {
+						const reason = run.detail?.(alert.cond, index);
+						const frame = `${ intervalLabel(interval) }봉`;
+						if (RULES.isBulldanAlert(alert.cond)) fire(alert, `${ frame } · ${ reason }`);
+						else fire(alert, `${ frame } · ${ RULES.describe(alert.cond) } (종가 ${ formatPrice(closed[index].close) })${ reason ? ` · ${ reason }` : '' }`);
+					}
 				}
 			}
 		}
@@ -1492,7 +1610,7 @@
 	function renderAlerts() {
 		const list = $('alerts');
 		if (state.alerts.length === 0) {
-			list.replaceChildren(el('li', { class: 'empty', text: '차트 상단의 알림 버튼으로 가격, 지표 조건, 작도 돌파 알림을 만드세요.' }));
+			list.replaceChildren(el('li', { class: 'empty', text: '차트 상단의 알림 버튼으로 가격, 지표 조건, 작도 돌파, 추천 타점 알림을 만드세요.' }));
 			return;
 		}
 		const ordered = [...state.alerts].sort((a, b) => Number(b.active) - Number(a.active));
@@ -1518,17 +1636,21 @@
 		}));
 	}
 
-	/** 알림 만들기: 가격, 지표 조건, 작도 돌파. tab과 drawingId로 처음 열 쪽을 정한다. */
-	function openAlertEditor(anchor, pane, tab = 'price', drawingId = null) {
+	/** 알림 만들기. 탭과 선택한 작도·불단왕 설정을 받아 처음 열 내용을 정한다. */
+	function openAlertEditor(anchor, pane, tab = 'price', drawingId = null, indicator = null) {
 		const last = pane.lastPrice();
-		if (last === undefined) return;
 		const symbol = pane.cfg.symbol;
-		const tabs = [['price', '가격'], ['cond', '지표 조건'], ['drawing', '작도 돌파']];
+		const tabs = [['price', '가격'], ['cond', '지표 조건'], ['drawing', '작도 돌파'], ['recommended', '추천 타점']];
 		const nav = el('div', { class: 'seg alert-tabs' });
 		const body = el('div', { class: 'alert-body' });
 		const note = el('p', { class: 'hint', text: '앱(브라우저 탭)이 켜져 있는 동안 확인합니다.' });
+		let draft = null;
 
 		const priceView = () => {
+			if (last === undefined) {
+				body.replaceChildren(el('p', { class: 'hint', text: '가격을 불러오면 가격 알림을 만들 수 있습니다.' }));
+				return;
+			}
 			const input = el('input', { type: 'number', step: 'any', min: '0', value: String(last) });
 			const submit = () => {
 				const price = Number(input.value);
@@ -1542,8 +1664,7 @@
 			body.replaceChildren(input,
 				el('p', { class: 'hint', text: `${ symbolTitle(symbol) } 가격이 이 값에 닿으면 알립니다.` }),
 				el('div', { class: 'actions' }, el('button', { class: 'primary', text: '알림 추가', onclick: submit })));
-			input.focus();
-			input.select();
+			return input;
 		};
 
 		const condView = () => {
@@ -1601,13 +1722,64 @@
 				})));
 		};
 
-		const show = (id) => {
-			tab = id;
-			nav.replaceChildren(...tabs.map(([key, label]) => el('button', { class: key === id ? 'on' : '', text: label, onclick: () => show(key) })));
-			({ price: priceView, cond: condView, drawing: drawingView })[id]();
+		const recommendedView = () => {
+			const def = IND.byId.get('bulldan');
+			if (!draft) {
+				const onChart = indicator ?? state.indicators.find(item => item.type === def.id && !item.hidden)
+					?? state.indicators.find(item => item.type === def.id);
+				const interval = indicator && pane.frameOf?.({ def, cfg: indicator });
+				draft = { symbol, interval: interval || pane.cfg.interval, params: RULES.cleanParams(def, onChart?.params),
+					mask: IND.bulldanAlertMask, repeat: true };
+			}
+			const submit = el('button', { class: 'primary', text: '알림 추가', onclick: () => {
+				const cond = RULES.cleanCond({ kind: 'signal', type: def.id, signal: 'planAny', params: draft.params, planAlertKinds: draft.mask });
+				if (!cond) return;
+				closePopover();
+				addCondAlert(draft.symbol, draft.interval, cond, draft.repeat);
+				toast(`알림을 만들었습니다: ${ RULES.describe(cond, `${ intervalLabel(draft.interval) }봉`) }`);
+			} });
+			submit.disabled = !draft.mask;
+			const checkbox = (label, selected, change) => el('label', { class: 'alert-check' },
+				checkInput(selected, change), el('span', { text: label }));
+			const group = (label, controls) => el('fieldset', { class: 'recommendation-checks' },
+				el('legend', { text: label }), el('div', { class: 'recommendation-options' }, ...controls));
+			const timing = IND.bulldanAlertKinds.map(([bit, label]) => checkbox(label, Boolean(draft.mask & bit), on => {
+				draft.mask = on ? draft.mask | bit : draft.mask & ~bit;
+				submit.disabled = !draft.mask;
+			}));
+			const setups = IND.bulldanAlertSetups.map(([id, label, key]) => checkbox(label, Boolean(draft.params[key] && draft.params[id]), on => {
+				draft.params[key] = Number(on);
+				if (on) draft.params[id] = 1;
+			}));
+			const pick = el('button', { class: 'text-btn recommendation-symbol', text: symbolTitle(draft.symbol),
+				'aria-label': '알림 종목 검색', onclick: () => openSymbolPicker(anchor.isConnected ? anchor : pane.body, id => {
+					draft.symbol = id;
+					show('recommended');
+				}, '', () => show('recommended')) });
+			const numberField = key => {
+				const param = def.params.find(item => item.k === key);
+				return field(param.label, numberInput(draft.params[key], param, value => { draft.params[key] = value; }));
+			};
+			body.replaceChildren(
+				el('div', { class: 'field' }, el('span', { text: '종목' }), pick),
+				field('봉', selectInput(draft.interval, INTERVALS, value => { draft.interval = value; })),
+				group('받을 시점', timing),
+				group('자동 진입 셋업', setups),
+				numberField('seed'), numberField('leverage'),
+				field('봉 마감 때마다 반복', checkInput(draft.repeat, value => { draft.repeat = value; })),
+				el('p', { class: 'hint', text: '앱이 켜져 있는 동안 봉이 마감될 때 확인합니다. 안드로이드는 백그라운드 알림이 동작할 때도 확인합니다. 텔레그램·디스코드를 연결하면 그쪽으로도 보냅니다.' }),
+				el('div', { class: 'actions' }, submit));
 		};
-		popover.className = 'popover alert-editor';
-		openPopover(anchor, el('p', { class: 'title', text: `${ symbolTitle(symbol) } 알림` }), nav, body, note);
+
+		const show = (id) => {
+			nav.replaceChildren(...tabs.map(([key, label]) => el('button', { class: key === id ? 'on' : '', text: label, onclick: () => show(key) })));
+			const input = ({ price: priceView, cond: condView, drawing: drawingView, recommended: recommendedView })[id]();
+			note.hidden = id === 'recommended';
+			popover.className = 'popover alert-editor';
+			openPopover(anchor.isConnected ? anchor : pane.body, el('p', { class: 'title', text: `${ symbolTitle(id === 'recommended' ? draft.symbol : symbol) } 알림` }), nav, body, note);
+			input?.focus();
+			input?.select();
+		};
 		show(tab);
 	}
 
@@ -1757,6 +1929,8 @@
 		}
 		const def = IND.byId.get(item.type);
 		const rows = [el('p', { class: 'title', text: `${ def.short } · ${ def.ko }` })];
+		if (item.type === 'bulldan') rows.push(el('button', { class: 'text-btn', text: '이 종목 추천 타점 알림',
+			onclick: () => openAlertEditor(anchor.isConnected ? anchor : pane.body, pane, 'recommended', null, item) }));
 
 		if (def.params.length) rows.push(el('div', { class: 'category', text: '입력값' }));
 		for (const param of def.params) {
@@ -2186,7 +2360,7 @@
 			this.typeButton.addEventListener('click', () => this.openTypeMenu());
 			const indicatorButton = el('button', { class: 'chip', title: '지표 검색', 'data-action': 'indicators' }, icon('indicator'), el('span', { text: '지표' }));
 			indicatorButton.addEventListener('click', () => openIndicatorPicker(indicatorButton, this));
-			const alertButton = el('button', { class: 'chip', title: '알림 추가: 가격, 지표 조건, 작도 돌파', 'data-action': 'alert' }, icon('bell'), el('span', { text: '알림' }));
+			const alertButton = el('button', { class: 'chip', title: '알림 추가: 가격, 지표 조건, 작도 돌파, 추천 타점', 'data-action': 'alert' }, icon('bell'), el('span', { text: '알림' }));
 			alertButton.addEventListener('click', () => openAlertEditor(alertButton, this));
 			const compareButton = el('button', { class: 'chip', title: '종목 비교: 다른 종목을 % 기준으로 겹쳐 봅니다', 'data-action': 'compare' }, icon('plus'), el('span', { text: '비교' }));
 			compareButton.addEventListener('click', () => openSymbolPicker(compareButton, symbol => this.addCompare(symbol)));
@@ -2668,11 +2842,22 @@
 			about.addEventListener('click', () => openIndicatorHelp(about, def));
 			const remove = el('button', { class: 'ind-btn', title: '삭제' }, icon('close'));
 			remove.addEventListener('click', () => this.removeIndicator(cfg.id));
-			nodes.push(el('span', { class: 'ind-actions' }, eye, gear, about, remove));
+			const actions = el('span', { class: 'ind-actions' }, eye, gear, about, remove);
+			if (def.id === 'bulldan') {
+				const label = '이 종목 추천 타점 알림';
+				const bell = el('button', { class: 'ind-btn', title: label, 'aria-label': label }, icon('bell'));
+				bell.addEventListener('click', () => openAlertEditor(bell, this, 'recommended', null, cfg));
+				actions.insertBefore(bell, remove);
+			}
+			nodes.push(actions);
 			for (const plot of def.plots) {
 				const value = el('b');
 				ind.values[plot.k] = value;
 				nodes.push(value);
+			}
+			if (def.id === 'bulldan') {
+				ind.planValue = el('b');
+				nodes.push(ind.planValue);
 			}
 			ind.row = el('div', { class: `legend-row ind-row${ def.overlay ? '' : ' floating' }` }, ...nodes);
 			(def.overlay ? this.legend : this.body).append(ind.row);
@@ -2758,7 +2943,8 @@
 
 		computeIndicators() {
 			const source = IND.source(this.bars);
-			const context = { tzOffset: TZ_OFFSET, symbol: this.cfg.symbol, interval: this.cfg.interval, info: symbolInfo(this.cfg.symbol), closedBefore: Date.now() / 1000 + TZ_OFFSET - INTERVAL_SECONDS[this.cfg.interval] };
+			const context = { tzOffset: TZ_OFFSET, symbol: this.cfg.symbol, interval: this.cfg.interval, info: symbolInfo(this.cfg.symbol), pricePrecision: this.precision,
+				closedBefore: Date.now() / 1000 + TZ_OFFSET - INTERVAL_SECONDS[this.cfg.interval] };
 			// 위 주기의 봉이 도착하면 지표를 다시 계산한다.
 			this.basisReady ??= () => {
 				if (this.dead || this.bars.length === 0) return;
@@ -2790,7 +2976,8 @@
 			const count = this.bars.length;
 			const empty = () => Object.fromEntries(ind.def.plots.map(plot => [plot.k, new Array(count).fill(null)]));
 			if (!count) return empty();
-			const basis = basisFor(this.cfg.symbol, frame, this.basisReady);
+			const minimum = ind.def.id === 'bulldan' && ind.cfg.params.plan ? IND.bulldanHistoryLength(ind.cfg.params) : 0;
+			const basis = basisFor(this.cfg.symbol, frame, this.basisReady, minimum);
 			if (!basis.bars?.length) return empty();
 			const merged = mergeFrame(basis.bars, this.bars, frame);
 			let out;
@@ -2835,6 +3022,8 @@
 				};
 				mapped.$draw = mapFrameDraw(out.$draw, indexAt, seriesAt, ind.def);
 			}
+			if (out.$plan) mapped.$plan = { latest: out.$plan.latest };
+			if (out.$bulldanSetup) mapped.$bulldanSetup = out.$bulldanSetup;
 			return mapped;
 		}
 
@@ -2885,6 +3074,7 @@
 		async load() {
 			const token = ++this.token;
 			const { symbol, interval } = this.cfg;
+			this.loadedBarsKey = null;
 			this.endReplay();
 			this.clearTrades();
 			this.closeSocket();
@@ -2893,10 +3083,14 @@
 			this.zoomOutButton.hidden = true;
 			this.status.textContent = '불러오는 중…';
 			try {
-				const loaded = await loadBars(symbol, interval);
+				const key = `${ symbol }|${ interval }`, known = recommendationHistory.get(key);
+				const plans = state.indicators.filter(item => item.type === 'bulldan' && item.params.plan && !item.hidden);
+				const minimum = Math.max(0, ...plans.map(item => IND.bulldanHistoryLength(item.params)));
+				const loaded = minimum || known ? await loadBulldanHistory(symbol, interval, minimum, known) : await loadBars(symbol, interval);
 				if (token !== this.token || this.dead) return;
 				if (loaded.bars.length === 0) throw new Error('데이터 없음');
 				this.bars = loaded.bars;
+				this.loadedBarsKey = key;
 				this.precision = loaded.precision;
 				// 과거 이어 받기를 지원하지 않는 공급원은 처음 받은 범위가 전부다.
 				this.noMore = PROV.resolve(symbol).provider.noPaging === true;
@@ -2920,6 +3114,26 @@
 				this.updateLegend();
 				this.status.textContent = `${ symbolTitle(symbol) } 데이터를 불러오지 못했습니다.`;
 			}
+		}
+
+		/** 알림과 같은 마감봉 이력을 쓰되 진행 중인 봉과 화면 위치를 지킨다. */
+		alignAlertHistory(history, closedBefore) {
+			const current = this.bars;
+			if (!current.length || !history.length) return;
+			const live = current.filter(bar => bar.time >= closedBefore);
+			const merged = mergeCandleHistory(history, live);
+			if (current.length === merged.length && current.every((bar, i) => {
+				const other = merged[i];
+				return bar.time === other.time && bar.open === other.open && bar.high === other.high && bar.low === other.low
+					&& bar.close === other.close && bar.volume === other.volume;
+			})) return;
+			const scale = this.chart.timeScale(), range = scale.getVisibleLogicalRange();
+			const prepend = merged.findIndex(bar => bar.time === current[0].time);
+			this.bars = merged;
+			this.setAllData();
+			this.updateLegend();
+			this.layer.redraw();
+			if (range && prepend > 0) scale.setVisibleLogicalRange({ from: range.from + prepend, to: range.to + prepend });
 		}
 
 		async loadMore() {
@@ -3034,6 +3248,7 @@
 						? '–'
 						: this.formatValue(ind.def, value);
 				}
+				if (ind.planValue) ind.planValue.textContent = formatBulldanPlan(ind.out?.$plan?.latest, this.precision, ind.out?.$bulldanSetup);
 			}
 			this.positionLegends();
 		}
@@ -3853,6 +4068,12 @@
 	function toggleExtended() {
 		state.extended = !state.extended;
 		PROV.options.extended = state.extended;
+		for (const cache of [basisBars, recommendationHistory, nextCondCheck]) {
+			for (const key of cache.keys()) {
+				const symbol = key.slice(0, key.lastIndexOf('|'));
+				if (PROV.resolve(symbol)?.provider.sessions) cache.delete(key);
+			}
+		}
 		save();
 		for (const pane of panes) {
 			pane.refreshScaleButtons();

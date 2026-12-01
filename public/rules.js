@@ -37,12 +37,14 @@ window.ChartDeskRules = (() => {
 		const out = {};
 		for (const param of def.params) {
 			const value = Number(params?.[param.k]);
-			out[param.k] = Number.isFinite(value) ? Math.max(param.min ?? -Infinity, value) : param.def;
+			out[param.k] = Number.isFinite(value) ? Math.min(param.max ?? Infinity, Math.max(param.min ?? -Infinity, value)) : param.def;
 		}
 		return out;
 	}
 
 	// ---------- 확인과 정리 ----------
+
+	const isBulldanAlert = cond => cond?.kind === 'signal' && cond.type === 'bulldan' && cond.signal === 'planAny';
 
 	/** 피연산자를 정리한다. 쓸 수 없으면 null. */
 	function cleanOperand(operand) {
@@ -66,7 +68,14 @@ window.ChartDeskRules = (() => {
 		if (cond.kind === 'signal') {
 			const def = IND.byId.get(cond.type);
 			if (!def?.signals?.some(([id]) => id === cond.signal)) return null;
-			return { kind: 'signal', type: def.id, params: cleanParams(def, cond.params), signal: cond.signal };
+			const result = { kind: 'signal', type: def.id, params: cleanParams(def, cond.params), signal: cond.signal };
+			if (isBulldanAlert(result)) {
+				const mask = Number(cond.planAlertKinds ?? IND.bulldanAlertMask);
+				if (!Number.isInteger(mask) || mask < 1 || mask > IND.bulldanAlertMask) return null;
+				result.planAlertKinds = mask;
+				result.params.plan = 1;
+			}
+			return result;
 		}
 		const left = cleanOperand(cond.left);
 		const right = cleanOperand(cond.right);
@@ -86,7 +95,12 @@ window.ChartDeskRules = (() => {
 		return def.plots.length > 1 ? `${ name } ${ plot.label }` : name;
 	}
 
-	function describe(cond) {
+	function describe(cond, interval) {
+		if (isBulldanAlert(cond)) {
+			const mask = cond.planAlertKinds ?? IND.bulldanAlertMask;
+			const labels = IND.bulldanAlertKinds.filter(([bit]) => mask & bit).map(([, , short]) => short).join('·');
+			return ['추천 타점', interval, labels].filter(Boolean).join(' · ');
+		}
 		if (cond.kind === 'gosu') return `GOSU ${ GOSU_SIGNALS.find(([id]) => id === cond.signal)[1] } 신호`;
 		if (cond.kind === 'signal') {
 			const def = IND.byId.get(cond.type);
@@ -147,12 +161,12 @@ window.ChartDeskRules = (() => {
 		const truth = (cond) => {
 			const hits = new Array(n).fill(false);
 			if (cond.kind === 'signal') {
-				const key = `${ cond.type }|${ JSON.stringify(cond.params) }|${ cond.signal }`;
+				const key = `${ cond.type }|${ JSON.stringify(cond.params) }|${ cond.signal }|${ cond.planAlertKinds ?? '' }`;
 				if (!signals.has(key)) {
 					try {
 						const def = IND.byId.get(cond.type);
 						const signal = def.signals.find(([id]) => id === cond.signal);
-						const result = signal[2](output(cond.type, cond.params), source, cond.params);
+						const result = signal[2](output(cond.type, cond.params), source, cond.params, cond);
 						if (!Array.isArray(result) || result.length !== n) throw new Error('신호 길이가 맞지 않습니다.');
 						for (let i = 0; i < n; i++) hits[i] = result[i] === true;
 					}
@@ -195,7 +209,12 @@ window.ChartDeskRules = (() => {
 			return result;
 		};
 
-		return { values, truth, combine };
+		const detail = (cond, i) => {
+			if (cond.kind !== 'signal') return;
+			const describe = IND.byId.get(cond.type)?.signalDetail;
+			return describe?.(output(cond.type, cond.params), cond.signal, i, cond, context);
+		};
+		return { values, truth, combine, detail };
 	}
 
 	// ---------- 백테스트 ----------
@@ -302,7 +321,7 @@ window.ChartDeskRules = (() => {
 
 	return {
 		OPS, PRICE_FIELDS, GOSU_SIGNALS,
-		usable, usableDefs, usablePlots, signalDefs, defaultParams, cleanParams, cleanOperand, cleanCond, cleanStrategy,
+		usable, usableDefs, usablePlots, signalDefs, defaultParams, cleanParams, cleanOperand, cleanCond, cleanStrategy, isBulldanAlert,
 		operandText, describe, evaluator, backtest, catalogText,
 	};
 })();

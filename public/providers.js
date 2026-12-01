@@ -113,6 +113,10 @@ window.ChartDeskProviders = (() => {
 		name: '',
 		...fields,
 	});
+	const pairedSymbol = (code, suffix, type) => {
+		const quote = QUOTES.find(unit => code.endsWith(unit) && code.length > unit.length);
+		return { display: code + suffix, type, ...(quote ? { quote, base: code.slice(0, -quote.length) } : {}) };
+	};
 
 	// ---------- Binance (현물, USDT 무기한 선물): 웹소켓 실시간 ----------
 
@@ -122,7 +126,7 @@ window.ChartDeskProviders = (() => {
 			label,
 			group: 'Binance',
 			realtime: true,
-			describe: code => ({ display: code + suffix, type }),
+			describe: code => pairedSymbol(code, suffix, type),
 
 			async klines(code, interval, endMs, limit = 1000) {
 				const query = new URLSearchParams({ symbol: code, interval, limit: String(limit) });
@@ -147,12 +151,11 @@ window.ChartDeskProviders = (() => {
 
 			async symbols() {
 				const info = await firstOk(restBases, infoPath);
-				return info.symbols.filter(accept).map(row => entry(provider, row.symbol, {
-					display: row.symbol + suffix,
-					base: row.baseAsset,
-					quote: row.quoteAsset,
-					type,
-				}));
+				return info.symbols.filter(accept).map(row => {
+					const step = row.filters?.find(filter => filter.filterType === 'LOT_SIZE')?.stepSize;
+					const quantityPrecision = typeof step === 'string' && Number(step) > 0 ? decimalsOf(step) : row.quantityPrecision ?? row.baseAssetPrecision;
+					return entry(provider, row.symbol, { display: row.symbol + suffix, base: row.baseAsset, quote: row.quoteAsset, quantityPrecision, type });
+				});
 			},
 
 			streamBars(code, interval, onBar, onReconnect) {
@@ -238,7 +241,7 @@ window.ChartDeskProviders = (() => {
 			quoteMs: 4000,
 			describe(code) {
 				const [quote, coin] = code.split('-');
-				return { display: `${ coin }${ quote }`, type: 'crypto' };
+				return { display: `${ coin }${ quote }`, type: 'crypto', base: coin, quote };
 			},
 
 			async klines(code, interval, endMs, limit = 200) {
@@ -314,7 +317,7 @@ window.ChartDeskProviders = (() => {
 			group: 'Bybit',
 			pollMs: 3000,
 			quoteMs: 5000,
-			describe: code => ({ display: code + suffix, type }),
+			describe: code => pairedSymbol(code, suffix, type),
 
 			async klines(code, interval, endMs, limit = 1000) {
 				const query = new URLSearchParams({ category, symbol: code, interval: BYBIT_INTERVALS[interval], limit: String(limit) });
@@ -382,7 +385,10 @@ window.ChartDeskProviders = (() => {
 			group: 'OKX',
 			pollMs: 3000,
 			quoteMs: 5000,
-			describe: code => ({ display: display(code), type }),
+			describe: code => {
+				const [base, quote] = code.split('-');
+				return { display: display(code), type, base, quote };
+			},
 
 			async klines(code, interval, endMs) {
 				// 최근 봉과 과거 봉의 주소가 다르다.
