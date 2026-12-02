@@ -2729,7 +2729,17 @@
 			if (!item) return;
 			if (item.companionOf) { this.removeIndicator(id); return; }
 			item.hidden = !item.hidden;
-			indicatorsChanged();
+			// 세트가 만든 패널은 부모의 표시 여부에 따라 기존처럼 붙이거나 뗀다.
+			if (state.indicators.some(child => child.companionOf === id)) { indicatorsChanged(); return; }
+			panes.forEach(pane => {
+				// 보조 패널의 값 라벨이 사라져도 모든 패널이 공유하는 가격 축 폭을 지킨다.
+				const axis = pane.chart.priceScale('right');
+				const width = axis.width();
+				if (width > axis.options().minimumWidth) axis.applyOptions({ minimumWidth: width });
+				pane.restyleIndicators();
+				pane.layer.redraw();
+			});
+			save();
 		}
 
 		styleOf(item, plot) {
@@ -2754,6 +2764,8 @@
 
 		/** 설정이 바뀔 때마다 지표 시리즈를 모두 다시 만든다. 보조 패널 번호가 항상 연속이 된다. */
 		buildIndicators() {
+			const timeScale = this.chart.timeScale();
+			const range = timeScale.getVisibleLogicalRange();
 			for (const ind of this.inds) {
 				for (const series of Object.values(ind.series)) this.chart.removeSeries(series);
 				ind.row.remove();
@@ -2800,10 +2812,17 @@
 				this.buildLegendRow(ind);
 				this.inds.push(ind);
 			}
+			if (nextPane > 1) {
+				// 저장된 숨김 지표를 처음 보일 때도 보조 패널의 가격 라벨 자리를 확보한다.
+				const axis = this.chart.priceScale('right');
+				const minimumWidth = 88;
+				if (axis.options().minimumWidth < minimumWidth) axis.applyOptions({ minimumWidth });
+			}
 			this.applyScale();
 			this.applyPaneSizes();
 			this.restyleIndicators();
 			this.setIndicatorData();
+			if (range) timeScale.setVisibleLogicalRange(range);
 			this.updateLegend();
 			this.layer.redraw();
 			requestAnimationFrame(() => this.positionLegends());
@@ -2813,6 +2832,11 @@
 		restyleIndicators() {
 			for (const ind of this.inds) {
 				ind.row.classList.toggle('off', ind.cfg.hidden === true);
+				const title = ind.cfg.hidden ? '보이기' : '숨기기';
+				if (ind.eye.title !== title) {
+					ind.eye.title = title;
+					ind.eye.replaceChildren(icon(ind.cfg.hidden ? 'eyeOff' : 'eye'));
+				}
 				for (const plot of ind.def.plots) {
 					const style = this.styleOf(ind.cfg, plot);
 					const options = { visible: plot.type === 'hist' ? !ind.cfg.hidden : style.visible };
@@ -2836,6 +2860,7 @@
 			// 값의 글자 폭이 변해도 버튼이 밀리지 않도록 버튼을 값보다 앞에 둔다.
 			const eye = el('button', { class: 'ind-btn', title: cfg.hidden ? '보이기' : '숨기기' }, icon(cfg.hidden ? 'eyeOff' : 'eye'));
 			eye.addEventListener('click', () => this.toggleIndicator(cfg.id));
+			ind.eye = eye;
 			const gear = el('button', { class: 'ind-btn', title: '설정' }, icon('gear'));
 			gear.addEventListener('click', () => openIndicatorSettings(gear, this, cfg.id));
 			const about = el('button', { class: 'ind-btn', title: '설명과 사용법' }, icon('help'));

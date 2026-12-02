@@ -176,20 +176,53 @@ function settingsUi(stored = new Map()) {
 	vm.runInContext(source.slice(source.indexOf('\tfunction openIndicatorSettings'), source.indexOf('\t// ---------- 작도 ----------')), c);
 	c.state = stored.size ? c.loadState() : { ...c.defaultState(), indicators: [] };
 	pane.bars = wave(320);
-	pane.buildIndicators = () => {
-		pane.inds = c.state.indicators.map(cfg => {
+	pane.buildIndicators = function () {
+		this.inds = c.state.indicators.map(cfg => {
 			const def = IND.byId.get(cfg.type);
-			return { cfg, def, out: def.calc(IND.source(pane.bars), cfg.params, {}),
+			return { cfg, def, out: def.calc(IND.source(this.bars), cfg.params, {}),
 				series: Object.fromEntries(def.plots.map(plot => [plot.k, { options: { color: plot.color }, applyOptions(options) { Object.assign(this.options, options); } }])),
-				values: Object.fromEntries(def.plots.map(plot => [plot.k, { style: {} }])), row: { classList: { toggle() {} } } };
+				values: Object.fromEntries(def.plots.map(plot => [plot.k, { style: {} }])), row: { classList: { toggle() {} } },
+				eye: el('button', { title: cfg.hidden ? '보이기' : '숨기기' }) };
 		});
-		pane.restyleIndicators();
+		this.restyleIndicators();
 	};
 	c.panes.push(pane); pane.buildIndicators();
 	const open = id => { c.settingsId = id; vm.runInContext('openIndicatorSettings(anchor,pane,settingsId)', c); };
 	const control = label => all(rows, n => n['aria-label'] === label)[0];
 	return { ...result, rows, stored, open, control };
 }
+
+test('보조 지표의 눈 버튼은 모든 차트에서 시리즈를 유지하며 표시와 축 폭을 갱신한다', () => {
+	const { c, pane } = settingsUi();
+	pane.addIndicator('rsi');
+	const [cfg] = c.state.indicators;
+	const other = new c.Pane();
+	other.bars = pane.bars;
+	pane.buildIndicators.call(other);
+	c.panes.push(other);
+	c.icon = name => name;
+	const widths = [96, 102];
+	c.panes.forEach((chartPane, index) => {
+		const axisOptions = { minimumWidth: 88 };
+		chartPane.chart = { priceScale: () => ({
+			width: () => widths[index],
+			options: () => axisOptions,
+			applyOptions: options => Object.assign(axisOptions, options),
+		}) };
+		chartPane.layer = { redraw() {} };
+		chartPane.buildIndicators = () => assert.fail('시리즈를 재생성했다');
+	});
+	for (const [visible, title, icon] of [[false, '보이기', 'eyeOff'], [true, '숨기기', 'eye']]) {
+		pane.toggleIndicator(cfg.id);
+		c.panes.forEach((chartPane, index) => {
+			const [ind] = chartPane.inds;
+			assert.equal(chartPane.chart.priceScale().options().minimumWidth, widths[index]);
+			assert.equal(ind.eye.title, title);
+			assert.deepEqual(ind.eye.children, [icon]);
+			assert.ok(Object.values(ind.series).every(series => series.options.visible === visible));
+		});
+	}
+});
 
 test('세트 추가·삭제·숨기기·복수 인스턴스·재로딩은 소유한 RSI·매물대에만 적용한다', () => {
 	const { c, pane } = ui();
@@ -309,7 +342,11 @@ function renderUi() {
 	pane.priceFormat = () => ({});
 	const created = [];
 	pane.inds = []; pane.layer = { redraw() {} };
-	pane.chart = { removeSeries() {}, timeScale: () => ({ logicalToCoordinate: i => i * 3 }), addSeries: (_, options, panel) => {
+	const axisOptions = { minimumWidth: 0 };
+	const timeScale = { logicalToCoordinate: i => i * 3, getVisibleLogicalRange: () => null };
+	pane.chart = { removeSeries() {}, timeScale: () => timeScale,
+		priceScale: () => ({ options: () => axisOptions, applyOptions: options => Object.assign(axisOptions, options) }),
+		addSeries: (_, options, panel) => {
 		const series = { panel, levels: [], attachPrimitive(primitive) { this.primitive = primitive; }, priceToCoordinate: price => price * 2, createPriceLine(level) { this.levels.push(level.price); } };
 		created.push(series); return series;
 	} };
