@@ -872,6 +872,22 @@ input[type="color"]::-webkit-color-swatch { border: 0; border-radius: 3px; }
 .popover .notify .hint { overflow-wrap: anywhere; }
 .popover .notify .sync-row input { flex-basis: 100%; width: 100%; box-sizing: border-box; }
 .popover .notify .field { white-space: normal; }
+.screener fieldset { min-width: 0; margin: 0; padding: 0; border: 0; }
+.screener fieldset > b { display: block; margin-top: 10px; }
+.screener-modes { margin-top: 4px; border: 1px solid var(--border); border-radius: var(--radius); }
+.screener-modes label { display: flex; align-items: baseline; gap: 6px; padding: 6px; cursor: pointer; }
+.screener-modes label + label { border-top: 1px solid var(--border); }
+.screener-modes small { display: block; color: var(--muted); }
+.screener-modes small.down { color: var(--down); }
+.popover .screener-keys input { flex-basis: 100%; }
+.screener-book details { padding: 5px 0; border-top: 1px solid var(--border); }
+.screener-book summary { cursor: pointer; }
+.screener-book ul { margin: 4px 0; padding: 0; list-style: none; }
+.screener-book li { padding: 4px 2px; }
+.screener-book li > span { margin-left: 6px; }
+.screener .hint, .screener-report pre { overflow-wrap: anywhere; }
+.screener-report { margin: 6px 0; }
+.screener-report pre { margin: 3px 0; padding: 6px; border-radius: var(--radius); background: var(--panel-2); white-space: pre-wrap; font: inherit; font-size: 12px; }
 .toast.sync-ask { border-left-color: var(--accent); }
 .toast .actions { display: flex; flex-wrap: wrap; gap: 6px; margin-top: 8px; }
 

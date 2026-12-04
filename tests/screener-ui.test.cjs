@@ -1,0 +1,181 @@
+const { test } = require('node:test');
+const assert = require('node:assert/strict');
+const fs = require('node:fs');
+const path = require('node:path');
+const vm = require('node:vm');
+const { el, all } = require('./dom-helper.cjs');
+
+const source = fs.readFileSync(path.join(__dirname, '../public/app.js'), 'utf8');
+const section = (start, end) => source.slice(source.indexOf(start), source.indexOf(end));
+const code = [
+	section('\tfunction formatPrice(', '\tfunction formatBulldanPlan('),
+	section('\tconst field =', '\tfunction listen('),
+	section('\t// ---------- 주식·코인 스크리너', '\t// ---------- 메시지 알림'),
+].join('\n');
+const tick = () => new Promise(resolve => setImmediate(resolve));
+const find = (box, predicate) => {
+	const node = all(box, predicate)[0];
+	assert.ok(node, '화면에서 요소를 찾을 수 있어야 한다');
+	return node;
+};
+const named = (box, label) => find(box, node => node.textContent === label);
+const input = (box, label) => find(box, node => node['aria-label'] === label);
+const toggle = (box, label) => find(box, node => node.tag === 'label' && node.children[0].textContent === label).children[1];
+
+function setup({ platform, native, missing, connected = false } = {}) {
+	const calls = [];
+	const state = {
+		enabled: false, preset: 'balanced', presets: {
+			balanced: { name: '추천(주식 40·코인 60)', size: 0.1, max: 8, coin: { size: 0.3, max: 8 }, note: '추천 방식의 서버 안내' },
+			basic: { name: '기본', size: 0.25, max: 8, note: '기본 방식의 서버 안내' },
+			aggressive: { name: '공격', size: 0.5, max: 8, note: '공격 방식의 서버 경고' },
+		},
+		strategies: { ibs: { name: 'IBS 눌림' } }, demoTrading: connected, okx: { connected, hint: connected ? '…1234' : '' },
+		positions: [{ sym: 'AMD', kind: 'ibs', day: '2026-12-01', entry: 100, held: 2 }],
+		coin: { positions: [{ sym: 'BTC', kind: 'ictShort', dir: -1, entry: 200, stop: 220, tp: 140, held: 1 }],
+			pending: [{ sym: 'ETH', kind: 'ictLong', entry: 50, stop: 48, cancel: 60, waited: 3 }], lastReport: '저장된 코인 보고서' },
+		history: Array.from({ length: 52 }, (_, i) => ({ sym: `종목${ i }`, kind: 'ibs', exitDay: '2026-12-02', entry: 100, exit: i % 2 ? 105 : 98, ret: i % 2 ? 0.05 : -0.02, why: '청산' })),
+		lastReport: '저장된 주식 보고서',
+	};
+	const app = { calls, state, errors: {}, result: { stocks: { fresh: false, preview: '주식\n미리보기' }, coins: { fresh: false, preview: '코인\n미리보기' } } };
+	const ctx = vm.createContext({ el, window: { chartdeskApp: platform && { platform }, ChartDeskNative: native },
+		fetch: async (url, options) => {
+			const route = url.replace('/api/screener/', '');
+			const body = options.body && JSON.parse(options.body);
+			calls.push({ route, options, body });
+			if (missing && route === 'status') return { status: 404, ok: false, json: async () => { throw new Error('HTML 응답'); } };
+			if (app.errors[route]) return { status: 400, ok: false, json: async () => ({ error: app.errors[route] }) };
+			let result = state;
+			switch (route) {
+				case 'status': break;
+				case 'demo': result = { equity: 12345.67, posMode: 'net_mode' }; break;
+				case 'config':
+					if ('okx' in body) {
+						state.okx = { connected: !!body.okx, hint: body.okx ? '…5678' : '' };
+						if (!body.okx) state.demoTrading = false;
+					}
+					else Object.assign(state, body);
+					break;
+				case 'run':
+					result = app.result;
+					if (result.stocks.fresh) state.lastReport = result.stocks.report;
+					break;
+				default: throw new Error(`없는 경로 ${ route }`);
+			}
+			return { status: 200, ok: true, json: async () => structuredClone(result) };
+		} });
+	vm.runInContext(code, ctx);
+	app.box = vm.runInContext('screenerSection()', ctx);
+	return app;
+}
+
+test('설정의 메시지 알림 다음에 스크리너를 열고 보유·대기와 최근 50건, 지난 보고서를 표시한다', async () => {
+	assert.match(source, /notifySection\(\),\s*screenerSection\(\),/);
+	const { box, calls } = setup({ connected: true });
+	await tick();
+	assert.equal(box.hidden, false);
+	for (const title of ['주식 보유 (1)', '코인 보유 (1)', '코인 대기 (1)', '최근 기록 (50)', 'AMD · IBS 눌림', 'ETH · ICT 롱',
+		'BTC · ICT 숏', '저장된 주식 보고서', '저장된 코인 보고서', '연결됨 …1234', '모의 계좌 자산 12,345.67 USDT']) named(box, title);
+	const records = all(box, n => n.tag === 'li' && n.children[0].textContent.startsWith('종목'));
+	assert.equal(records.length, 50);
+	assert.equal(records[0].children[0].textContent, '종목51 · IBS 눌림');
+	assert.equal(records.at(-1).children[0].textContent, '종목2 · IBS 눌림');
+	assert.equal(named(box, '+5.00%').className, 'up');
+	assert.equal(named(box, '-2.00%').className, 'down');
+	assert.deepEqual(calls.map(c => [c.route, c.options.method]), [['status', 'GET'], ['demo', 'GET']]);
+});
+
+test('운용 방식마다 서버의 진입 비율, 자리 수, 최대 노출과 안내를 표시한다', async () => {
+	const { box, state } = setup();
+	await tick();
+	const descriptions = {
+		balanced: '주식 진입 10%·최대 8개 / 코인 진입 30%·최대 8개 · 최대 노출 320%',
+		basic: '진입 25% · 최대 8개 (주식·코인 공용 자리) · 최대 노출 200%',
+		aggressive: '진입 50% · 최대 8개 (주식·코인 공용 자리) · 최대 노출 400%',
+	};
+	for (const [id, preset] of Object.entries(state.presets)) {
+		const label = find(box, n => n.tag === 'label' && n.children[0].value === id);
+		assert.equal(label.children[0].checked, id === 'balanced');
+		named(label, preset.name);
+		const lines = all(label, n => n.tag === 'small');
+		assert.deepEqual(lines.map(n => n.textContent), [descriptions[id], preset.note]);
+		assert.equal(lines[1].className === 'down', id === 'aggressive');
+	}
+	assert.equal(all(box, n => n.textContent.includes('−54%')).length, 0);
+	named(box, '코인은 ICT 롱(20종)과 ㄴ자(8종)만 자동매매하고, 과매도·꼬리·ICT 숏은 참고 알림만 보냅니다.');
+});
+
+test('부분 설정 저장, OKX 키 연결·삭제와 모의 자동매매 활성 조건', async () => {
+	const { box, calls } = setup();
+	await tick();
+	const demo = toggle(box, '모의 자동매매'), enabled = toggle(box, '스크리너 켜기');
+	assert.equal(demo.disabled, true);
+	enabled.checked = true;
+	await enabled.emit('change');
+	await find(box, n => n.type === 'radio' && n.value === 'aggressive').emit('change');
+	assert.ok(find(box, n => n.type === 'radio' && n.value === 'aggressive').checked);
+	const fields = ['API 키', '시크릿', '암호'].map(label => input(box, `OKX ${ label }`));
+	const values = ['api-key', 'api-secret', 'passphrase'];
+	fields.forEach((n, i) => { assert.equal(n.type, 'password'); n.value = values[i]; });
+	await named(box, '키 저장').emit('click');
+	assert.ok(fields.every(n => n.value === ''));
+	assert.ok(find(box, n => n.children?.includes(fields[0])).hidden);
+	named(box, '연결됨 …5678');
+	assert.equal(demo.disabled, false);
+	demo.checked = true;
+	await demo.emit('change');
+	await named(box, '키 지우기').emit('click');
+	assert.equal(demo.checked, false);
+	assert.equal(demo.disabled, true);
+	assert.equal(find(box, n => n.children?.includes(fields[0])).hidden, false);
+	assert.equal(all(box, n => n.textContent.includes('12,345.67')).length, 0);
+	assert.ok(calls.every(c => c.options.credentials === 'same-origin'));
+	const saves = calls.filter(c => c.route === 'config');
+	assert.ok(saves.every(c => c.options.method === 'POST' && c.options.headers['Content-Type'] === 'application/json'));
+	assert.deepEqual(saves.map(c => c.body), [{ enabled: true }, { preset: 'aggressive' },
+		{ okx: { key: values[0], secret: values[1], passphrase: values[2] } }, { demoTrading: true }, { okx: null }]);
+});
+
+test('키 검증 오류를 그대로 표시하고 실패한 설정은 서버 값으로 되돌린다', async () => {
+	const { box, errors, calls } = setup();
+	await tick();
+	errors.config = 'OKX 모의투자 키 확인 실패: 암호가 일치하지 않습니다.';
+	input(box, 'OKX 암호').value = '재입력할 암호';
+	await named(box, '키 저장').emit('click');
+	assert.equal(named(box, errors.config).role, 'status');
+	assert.equal(input(box, 'OKX 암호').value, '재입력할 암호');
+	assert.equal(toggle(box, '모의 자동매매').disabled, true);
+	assert.ok(calls.every(c => c.route !== 'demo'));
+	const enabled = toggle(box, '스크리너 켜기');
+	enabled.checked = true;
+	await enabled.emit('change');
+	assert.equal(enabled.checked, false);
+});
+
+test('지금 확인은 두 시장의 여러 줄 결과를 보여 주고 새 마감이 있을 때 보유 상태를 다시 읽는다', async () => {
+	const app = setup();
+	await tick();
+	const run = named(app.box, '지금 확인');
+	await run.emit('click');
+	assert.equal(named(app.box, '주식\n미리보기').tag, 'pre');
+	named(app.box, '코인 미리보기');
+	named(app.box, '저장된 주식 보고서');
+	assert.deepEqual(app.calls.map(c => c.route), ['status', 'run']);
+	assert.equal(app.calls[1].options.method, 'POST');
+	app.result.stocks = { fresh: true, report: '새 주식 보고서\n둘째 줄' };
+	app.state.positions = [];
+	await run.emit('click');
+	assert.equal(all(app.box, n => n.textContent === app.result.stocks.report).length, 2);
+	assert.equal(named(app.box, '코인\n미리보기').tag, 'pre');
+	named(app.box, '주식 보유 (0)');
+	assert.equal(app.calls.at(-1).route, 'status');
+});
+
+test('안드로이드에서는 요청 없이 숨기고 status 404에서도 섹션을 숨긴다', async () => {
+	for (const options of [{ platform: 'android' }, { native: {} }, { missing: true }]) {
+		const { box, calls } = setup(options);
+		await tick();
+		assert.equal(box.hidden, true);
+		assert.deepEqual(calls.map(c => c.route), options.missing ? ['status'] : []);
+	}
+});

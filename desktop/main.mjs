@@ -205,7 +205,12 @@ if (!app.requestSingleInstanceLock()) {
     // 서버 모듈은 키 파일 위치를 정한 뒤에 띄운다. 앱 폴더는 읽기 전용이라 사용자 데이터 폴더에 둔다.
     const { startServer } = await import("../server.mjs");
     try {
-      ({ url: origin } = await startServer({ port: PORT, keyFile: join(app.getPath("userData"), "ai-keys.json") }));
+      ({ url: origin } = await startServer({
+        port: PORT,
+        keyFile: join(app.getPath("userData"), "ai-keys.json"),
+        // 주식선물 스크리너 신호를 윈도우 알림으로도 띄운다.
+        notifyLocal: (title, body) => Notification.isSupported() && new Notification({ title, body }).show(),
+      }));
     } catch (error) {
       dialog.showErrorBox("ChartDesk를 시작하지 못했습니다", `포트 ${PORT}을 쓸 수 없습니다. 다른 프로그램이 쓰고 있는지 확인하세요.\n\n${error?.message ?? error}`);
       app.quit();

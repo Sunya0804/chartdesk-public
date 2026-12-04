@@ -1622,6 +1622,13 @@ window.ChartDeskIndicators = (() => {
 	// ---------- ICT (시장 구조, 오더블록, FVG, 유동성, 프리미엄·디스카운트) ----------
 	// ICT에서 쓰는 개념을 봉 데이터만으로 기계적으로 찾는다. 재량 판단을 대신하지는 못한다.
 
+	// 첫 봉과 셋째 봉 사이의 가격 틈이 생긴 방향. 셋째 봉 마감 때 확정한다.
+	function ictGapDirection(s, i, minimum = 0) {
+		if (s.l[i] - s.h[i - 2] > minimum) return 1;
+		if (s.l[i - 2] - s.h[i] > minimum) return -1;
+		return 0;
+	}
+
 	function ictStructure(s, p) {
 		const from = p.bars > 0 ? Math.max(0, s.n - p.bars) : 0;
 		const out = { eq: blank(s.n), high: blank(s.n), low: blank(s.n) };
@@ -1702,9 +1709,9 @@ window.ChartDeskIndicators = (() => {
 
 			// FVG: 세 봉 중 가운데 봉이 급하게 움직여 첫 봉과 셋째 봉 사이에 거래되지 않은 틈이 남은 곳.
 			if (i - 2 >= from && ranges[i] !== null) {
-				const smallest = ranges[i] * 0.15;
-				if (s.l[i] - s.h[i - 2] > smallest && s.c[i - 1] > s.o[i - 1]) gaps.push({ dir: 1, top: s.l[i], bottom: s.h[i - 2], index: i - 1 });
-				else if (s.l[i - 2] - s.h[i] > smallest && s.c[i - 1] < s.o[i - 1]) gaps.push({ dir: -1, top: s.l[i - 2], bottom: s.h[i], index: i - 1 });
+				const dir = ictGapDirection(s, i, ranges[i] * 0.15);
+				if (dir === 1 && s.c[i - 1] > s.o[i - 1]) gaps.push({ dir, top: s.l[i], bottom: s.h[i - 2], index: i - 1 });
+				else if (dir === -1 && s.c[i - 1] < s.o[i - 1]) gaps.push({ dir, top: s.l[i - 2], bottom: s.h[i], index: i - 1 });
 			}
 
 			// 종가가 직전 스윙을 넘으면 구조 돌파. 추세와 같은 방향이면 BOS, 반대 방향이면 CHoCH.
@@ -2167,11 +2174,13 @@ window.ChartDeskIndicators = (() => {
 			plan.targets.forEach((price, i) => level(price, color, [6, 4], `목표 ${ i + 1 }${ i < plan.reached ? ' ✓' : '' } (${ notes[i] })`));
 			level(plan.stop, against, [2, 3], '무효화');
 		}
-		// 지금 상태 요약.
-		if (data.lines.length === 0) {
-			context.restore();
-			return;
-		}
+		drawIndicatorNotes(context, view, data);
+		context.restore();
+	}
+
+	// 차트 아래에 현재 상태나 주기 주의를 표시한다.
+	function drawIndicatorNotes(context, view, data) {
+		if (!data.lines?.length) return;
 		context.textAlign = 'left';
 		// 좁은 화면(휴대폰)에서는 글자를 줄이지 않고 줄을 바꾼다.
 		const room = Math.min(view.width - 40, 760);
@@ -2198,7 +2207,6 @@ window.ChartDeskIndicators = (() => {
 			context.fillStyle = row.color;
 			context.fillText(row.text, 16, top + 12 + i * 16);
 		});
-		context.restore();
 	}
 
 	customDefs.splice(2, 0, custom('wonyo', 'GOSU 지표', 'GOSU Indicator', 'GOSU 지표', 'gosu 고수 워뇨띠 변동성 역추세 급등 급락 환경 레짐 추격', '공개 거래내역(비트멕스 2018~2021) 직접 분석', false, 'osc',
@@ -2350,6 +2358,7 @@ window.ChartDeskIndicators = (() => {
 			if (mark.text) context.fillText(mark.text, at, tip + (mark.dir > 0 ? 15 : -15));
 			if (mark.subtitle) context.fillText(mark.subtitle, at, tip + (mark.dir > 0 ? 28 : -28), view.width - 12);
 		}
+		drawIndicatorNotes(context, view, data);
 		context.restore();
 	}
 
@@ -3628,6 +3637,239 @@ window.ChartDeskIndicators = (() => {
 					return out.rsi.map((v, i) => out.$closed?.[i] !== false && i > 0 && v !== null && out.rsi[i - 1] !== null && (low ? v <= level && out.rsi[i - 1] > level : v >= level && out.rsi[i - 1] < level));
 				}]), ...divergenceSignals().slice(0, 2).map(([id, label, fn]) => [id, label, (out, s, p) => fn(out, s, bulldanSettings(p))]),
 			] })));
+
+	// 주식 전략은 같은 봉에 신호가 나와도 보유 기간과 청산을 각각 계산한다.
+	function stockStrategyCalc(s, p, context, group) {
+		const useIbs = group !== 'growth' || p?.ibs >= 1, useTrend = group !== 'tech';
+		const ma200 = sma(s.c, 200), ma50 = useTrend ? sma(s.c, 50) : null;
+		const marks = [], segs = [];
+		let ibsLine = null, trendEntry = null;
+		const record = (i, entry, strategy, level, expired = false) => {
+			const price = s.c[i], buy = i === entry, dir = buy ? 1 : -1;
+			const gain = (price / s.c[entry] - 1) * 100;
+			const text = buy ? strategy : `${ gain > 0 ? '+' : '' }${ gain.toFixed(1) }%`;
+			const color = buy ? '#22c55e' : expired || gain === 0 ? '#9ca3af' : gain > 0 ? '#3b82f6' : '#ef4444';
+			const previous = marks.at(-1);
+			const offset = previous?.i === i && previous.dir === dir ? 24 : 0;
+			marks.push({ i, price, dir, text, color, offset, strategy, level, expired });
+		};
+		for (let i = 199; i < s.n; i++) {
+			if (!bulldanClosed(s, i, context)) continue;
+			const close = s.c[i];
+			if (ibsLine) {
+				ibsLine.b = i;
+				const crossed = close > s.h[i - 1];
+				if (crossed || i - ibsLine.a >= 5) {
+					record(i, ibsLine.a, 'IBS', ibsLine.pa, !crossed);
+					ibsLine = null;
+				}
+			}
+			else if (useIbs && close > ma200[i] && s.h[i] > s.l[i] && (close - s.l[i]) / (s.h[i] - s.l[i]) < 0.2) {
+				ibsLine = { a: i, b: i, pa: s.h[i], pb: s.h[i], color: '#3b82f6', dash: [4, 3], text: '매도 기준', point: true };
+				segs.push(ibsLine);
+				record(i, i, 'IBS', s.h[i]);
+			}
+			if (!useTrend) continue;
+			const stop = ma50[i];
+			if (trendEntry !== null) {
+				const previous = ma50[i - 1];
+				segs.push({ a: i - 1, b: i, pa: previous, pb: previous, color: '#f97316', dash: [], text: '' });
+				if (stop !== previous) segs.push({ a: i, b: i, pa: previous, pb: stop, color: '#f97316', dash: [], text: '' });
+				if (close < stop || i - trendEntry >= 300) {
+					record(i, trendEntry, '추세', stop, close >= stop);
+					trendEntry = null;
+				}
+			}
+			else if (stop > ma200[i] && crossUp(s.c, ma50, i)) {
+				trendEntry = i;
+				record(i, i, '추세', stop);
+				segs.push({ a: i, b: i, pa: stop, pb: stop, color: '#f97316', dash: [], text: 'SMA50 손절선', point: true });
+			}
+		}
+		const draw = { marks, segs };
+		if (context?.interval && context.interval !== '1d') {
+			draw.lines = ['백테스트는 일봉 기준'];
+			draw.tones = ['warn'];
+		}
+		return { ma200, $signalMarks: marks, $draw: draw };
+	}
+
+	const stockStrategyConditions = [
+		['buy', '모든 진입', mark => mark.dir > 0],
+		['sell', '모든 청산', mark => mark.dir < 0],
+		['ibsBuy', 'IBS 눌림 매수', mark => mark.dir > 0 && mark.strategy === 'IBS'],
+		['trendBuy', '50일선 추세 매수', mark => mark.dir > 0 && mark.strategy === '추세'],
+	];
+	const strategySignals = conditions => conditions.map(([id, label, match]) => [id, label, (out, s) => {
+		const hits = new Array(s.n).fill(false);
+		for (const mark of out.$signalMarks) if (match(mark)) hits[mark.i] = true;
+		return hits;
+	}]);
+	const stockStrategySignals = strategySignals(stockStrategyConditions);
+	function stockStrategyDetail(out, id, index, cond, context) {
+		const condition = stockStrategyConditions.find(([key]) => key === id);
+		if (!condition) return;
+		const price = value => bulldanFormat(value, 'price', context?.pricePrecision);
+		return out.$signalMarks.filter(mark => mark.i === index && condition[2](mark)).map(mark => {
+			const action = mark.dir > 0 ? '진입' : `${ mark.expired ? '기간 만료 ' : '' }청산 ${ mark.text }`;
+			const rule = mark.strategy === 'IBS' ? `매도 기준가(진입 봉 고가) ${ price(mark.level) } · 진입 후 5봉 만료` : `SMA50 손절선 ${ price(mark.level) }`;
+			return `${ mark.strategy } ${ action } · 기준가 ${ price(mark.price) } · ${ rule }`;
+		}).join('\n');
+	}
+	for (const [id, group, sector] of [['stratSemi', 'semi', '반도체'], ['stratTech', 'tech', '빅테크'], ['stratGrowth', 'growth', '고변동 성장주']]) {
+		const name = `커스텀 전략 (${ sector })`;
+		customDefs.push(custom(id, name, name, name, '주식 전략 IBS 눌림 50일선 추세 일봉', 'ChartDesk', true, 'price',
+			group === 'growth' ? [bool('ibs', 'IBS 눌림 사용', 0)] : [], [line('ma200', 'SMA200', '#a855f7')],
+			(s, p, context) => stockStrategyCalc(s, p, context, group),
+			shapes({ group: 'personal', compactLegend: true, signals: stockStrategySignals, signalDetail: stockStrategyDetail })));
+	}
+
+	// 확정된 최근 스윙만 사용한다. 스윕 당시의 반대편 스윙을 종가로 돌파해야 주문이 생긴다.
+	function coinIctOrders(s, context, dir, sweptPivots, oppositePivots) {
+		const orders = new Map(), long = dir > 0;
+		let liquidity = null, structure = null, sweep = null;
+		for (let i = 6; i < s.n && bulldanClosed(s, i, context); i++) {
+			const wick = long ? s.l[i] : s.h[i], extreme = long ? s.h[i] : s.l[i];
+			if (sweptPivots[i] !== null) liquidity = sweptPivots[i];
+			if (oppositePivots[i] !== null) structure = oppositePivots[i];
+			if (sweep && dir * (wick - sweep.stop) < 0) sweep = null;
+			if (sweep) {
+				sweep.extreme = long ? Math.max(sweep.extreme, extreme) : Math.min(sweep.extreme, extreme);
+				if (i - sweep.i >= 2 && ictGapDirection(s, i) === dir) sweep.gap = true;
+				if (dir * (s.c[i] - sweep.structure) > 0) {
+					if (sweep.gap) orders.set(i, { i, dir, stop: sweep.stop, entry: sweep.extreme + 0.705 * (sweep.stop - sweep.extreme) });
+					sweep = null;
+				}
+			}
+			if (structure !== null && dir * (s.c[i] - structure) > 0) structure = null;
+			if (liquidity !== null && dir * (wick - liquidity) < 0) {
+				if (structure !== null && dir * (s.c[i] - liquidity) > 0) sweep = { i, stop: wick, extreme, structure, gap: false };
+				liquidity = null;
+			}
+		}
+		return orders;
+	}
+
+	const coinStrategies = { oversold: '과매도 반등', lshape: 'ㄴ자', wick: '꼬리', ictLong: 'ICT 롱', ictShort: 'ICT 숏' };
+	function coinStrategyCalc(s, p, context) {
+		const { ma50, ma200, $signalMarks: setups } = bulldanCalc(s, { plan: 0 }, context);
+		const range = atr(s, 14), highs = pivots(s.h, 3, 3, true), lows = pivots(s.l, 3, 3, false);
+		const orders = { ictLong: coinIctOrders(s, context, 1, lows, highs), ictShort: coinIctOrders(s, context, -1, highs, lows) };
+		const pending = new Map(), positions = new Map(), lastEntries = new Map(), lastStars = new Map();
+		const marks = [], segs = [];
+		let nextSetup = 0;
+		const record = mark => {
+			let offset = 0;
+			for (let j = marks.length - 1; j >= 0 && marks[j].i === mark.i; j--) {
+				if (marks[j].dir === mark.dir) offset += 20;
+			}
+			marks.push({ ...mark, offset });
+		};
+		const level = (i, price, color, dash = []) => {
+			const seg = { a: i, b: i, pa: price, pb: price, color, dash, point: true };
+			segs.push(seg);
+			return seg;
+		};
+		const enter = (i, key, dir, entry, stop, target) => {
+			const pos = { key, strategy: coinStrategies[key], dir, entry, stop, target, start: i, peak: entry, trailing: key === 'lshape',
+				stopLine: level(i, stop, '#ef4444'), targetLine: target === null ? null : level(i, target, '#22c55e', [2, 3]) };
+			positions.set(key, pos);
+			const mark = { i, key, strategy: pos.strategy, dir, entry, stop, target, price: entry, kind: 'entry', text: pos.strategy, color: dir > 0 ? '#22c55e' : '#ef4444' };
+			record(mark);
+			const overlap = [...lastEntries.values()].filter(other => other.key !== key && other.dir === dir && i - other.i <= 2);
+			if (overlap.length) {
+				const star = lastStars.get(dir);
+				if (star?.i === i) star.entries.push(mark);
+				else {
+					const entries = [...overlap, mark];
+					record({ ...mark, kind: 'confluence', text: '★', color: '#fbbf24', entries });
+					lastStars.set(dir, { i, entries });
+				}
+			}
+			lastEntries.set(key, mark);
+		};
+		for (let i = 0; i < s.n && bulldanClosed(s, i, context); i++) {
+			const close = s.c[i], up = ma200[i] !== null && ma50[i] > ma200[i] && close > ma200[i];
+			const mixed = ma200[i] !== null && !up && !(ma50[i] < ma200[i] && close < ma200[i]);
+			// 지정가는 MSS 다음 봉부터 12번째 봉까지 체결할 수 있다.
+			for (const [key, order] of pending) {
+				if (s.l[i] <= order.entry && order.entry <= s.h[i]) {
+					pending.delete(key);
+					if (up) enter(i, key, order.dir, order.entry, order.stop, order.dir > 0 ? null : order.entry - 3 * (order.stop - order.entry));
+				}
+				else if (i - order.i === 12) pending.delete(key);
+			}
+			for (const [key, pos] of positions) {
+				pos.stopLine.b = i;
+				if (pos.targetLine) pos.targetLine.b = i;
+				const long = pos.dir > 0, stopped = long ? s.l[i] <= pos.stop : s.h[i] >= pos.stop;
+				// 숏 지정가 체결 봉에서는 체결 전에 저가를 찍었을 수 있어, 체결 후 도달이 확인되는 목표만 인정한다.
+				const canTake = pos.start < i || s.o[i] >= pos.entry || close <= pos.target;
+				const reached = pos.target !== null && (long ? s.h[i] >= pos.target : canTake && s.l[i] <= pos.target);
+				const expired = i - pos.start >= (key === 'lshape' ? 300 : 96);
+				if (stopped || reached || expired) {
+					const price = stopped ? pos.stop : reached ? pos.target : close;
+					const gain = pos.dir * (price - pos.entry) / pos.entry * 100;
+					const reason = stopped ? (pos.trailing ? '추적 손절' : '손절') : reached ? '익절' : '기간 만료';
+					record({ i, key, strategy: pos.strategy, kind: 'exit', dir: -pos.dir, entry: pos.entry, stop: pos.stop, target: pos.target, price, reason,
+						text: `${ gain > 0 ? '+' : '' }${ gain.toFixed(1) }%`, color: reason === '기간 만료' || gain === 0 ? '#9ca3af' : gain > 0 ? '#3b82f6' : '#ef4444' });
+					positions.delete(key);
+					continue;
+				}
+				if (pos.target !== null) continue;
+				// 체결 봉에서 체결 이후임이 확실한 가격은 종가다. 새 손절선은 다음 봉부터 적용한다.
+				const best = key === 'ictLong' && i > pos.start ? s.h[i] : close;
+				pos.peak = Math.max(pos.peak, best);
+				if (!pos.trailing && pos.peak > pos.entry + (pos.entry - pos.stop)) pos.trailing = true;
+				const nextStop = pos.peak - (key === 'lshape' ? 4 : 3) * range[i];
+				if (pos.trailing && nextStop > pos.stop) {
+					segs.push({ a: i, b: i, pa: pos.stop, pb: nextStop, color: '#ef4444' });
+					pos.stopLine = level(i, nextStop, '#ef4444');
+					pos.stop = nextStop;
+				}
+			}
+			// 불장단타왕 진입은 신호 봉의 종가이므로 그 봉의 고저로 즉시 청산하지 않는다.
+			while (nextSetup < setups.length && setups[nextSetup].i === i) {
+				const key = bulldanSetupIds.get(setups[nextSetup++].text);
+				if (key !== 'oversold' && key !== 'lshape' && !(key === 'wick' && mixed)) continue;
+				if (positions.has(key) || !(range[i] > 0)) continue;
+				const stop = close - (key === 'lshape' ? 4 : 3) * range[i];
+				enter(i, key, 1, close, stop, key === 'lshape' ? null : close + 3 * range[i]);
+			}
+			for (const key of ['ictLong', 'ictShort']) {
+				const order = orders[key].get(i);
+				if (order && up && !positions.has(key) && !pending.has(key)) pending.set(key, order);
+			}
+		}
+		const draw = { marks, segs };
+		if (context?.interval && context.interval !== '4h') {
+			draw.lines = ['백테스트는 4시간봉 기준'];
+			draw.tones = ['warn'];
+		}
+		return { ma200, $signalMarks: marks, $draw: draw };
+	}
+
+	const coinStrategyConditions = [
+		['buy', '롱 진입', m => m.kind === 'entry' && m.dir === 1],
+		['sell', '모든 청산', m => m.kind === 'exit'],
+		['short', '숏 진입', m => m.kind === 'entry' && m.dir === -1],
+		['confluence', '같은 방향 진입 겹침', m => m.kind === 'confluence'],
+		...['oversold', 'lshape', 'wick'].map(key => [key, coinStrategies[key], m => m.kind === 'entry' && m.key === key]),
+		['ict', 'ICT 진입', m => m.kind === 'entry' && (m.key === 'ictLong' || m.key === 'ictShort')],
+	];
+	function coinStrategyDetail(out, id, index, cond, context) {
+		const condition = coinStrategyConditions.find(([key]) => key === id);
+		if (!condition) return;
+		const price = value => bulldanFormat(value, 'price', context?.pricePrecision);
+		return out.$signalMarks.filter(m => m.i === index && condition[2](m)).flatMap(m => m.entries ?? [m]).map(m => {
+			const target = m.target !== null ? `익절가 ${ price(m.target) }` : m.key === 'lshape' ? '4 ATR 추적' : '+1R 초과 후 3 ATR 추적';
+			const exit = m.kind === 'exit' ? ` · ${ m.reason } 청산가 ${ price(m.price) } (${ m.text })` : '';
+			return `${ m.strategy } · 진입가 ${ price(m.entry) } · 손절가 ${ price(m.stop) } · ${ target }${ exit }`;
+		}).join('\n');
+	}
+	customDefs.push(custom('stratCoin', '커스텀 전략 (코인)', '커스텀 전략 (코인)', '커스텀 전략 (코인)', '코인 전략 과매도 ㄴ자 꼬리 ICT 4시간봉', 'ChartDesk', true, 'price',
+		[], [line('ma200', 'SMA200', '#a855f7')], coinStrategyCalc,
+		shapes({ group: 'personal', compactLegend: true, signals: strategySignals(coinStrategyConditions), signalDetail: coinStrategyDetail })));
 
 	function source(bars) {
 		const s = { n: bars.length, t: [], o: [], h: [], l: [], c: [], v: [], hl2: [], hlc3: [] };

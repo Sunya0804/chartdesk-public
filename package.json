@@ -1,7 +1,7 @@
 {
   "name": "chartdesk",
   "productName": "ChartDesk",
-  "version": "1.5.5",
+  "version": "1.6.0",
   "private": true,
   "description": "개인용 실시간 차트 워크스페이스",
   "author": "Sunya0804",
@@ -27,6 +27,8 @@
     "productName": "ChartDesk",
     "files": [
       "server.mjs",
+      "screener.mjs",
+      "screener-coins.mjs",
       "public/**",
       "desktop/**",
       "package.json"

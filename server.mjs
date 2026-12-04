@@ -5,8 +5,9 @@ import { randomBytes } from "node:crypto";
 import { existsSync } from "node:fs";
 import { mkdir, readFile, rm, writeFile } from "node:fs/promises";
 import { homedir, tmpdir } from "node:os";
-import { delimiter, extname, join, normalize, resolve, sep } from "node:path";
+import { delimiter, dirname, extname, join, normalize, resolve, sep } from "node:path";
 import { fileURLToPath } from "node:url";
+import { createScreener, demoAccount, PRESETS, SECTORS, STRATEGIES } from "./screener.mjs";
 
 const home = fileURLToPath(new URL(".", import.meta.url));
 const root = join(home, "public");
@@ -742,6 +743,115 @@ async function handleNotify(req, res, url) {
   sendJson(res, 404, { error: "없는 주소입니다" });
 }
 
+// ---------- 주식선물 스크리너 ----------
+// 설정과 OKX 모의투자 키는 ai-keys.json의 screener에, 보유·기록은 같은 폴더의 screener-state.json에 둔다. 키는 화면으로 돌려보내지 않는다.
+const stateFile = () => join(dirname(keyFile), "screener-state.json");
+const screenerOf = (keys) => (keys.screener && typeof keys.screener === "object" ? keys.screener : {});
+async function loadScreenerState() {
+  try {
+    return JSON.parse(await readFile(stateFile(), "utf8"));
+  } catch {
+    return {};
+  }
+}
+let notifyLocal = null;
+const screener = createScreener({
+  settings: async () => screenerOf(await readKeys()),
+  loadState: loadScreenerState,
+  saveState: (state) => writeFile(stateFile(), JSON.stringify(state, null, 2)),
+  broadcast: async (title, body) => broadcast(notifyOf(await readKeys()), title, body),
+  notifyLocal: (title, body) => notifyLocal?.(title, body),
+});
+
+async function screenerStatus(config) {
+  const state = await loadScreenerState();
+  return {
+    enabled: Boolean(config.enabled),
+    preset: PRESETS[config.preset] ? config.preset : "balanced",
+    presets: PRESETS,
+    strategies: STRATEGIES,
+    sectors: SECTORS,
+    demoTrading: Boolean(config.demoTrading),
+    okx: { connected: Boolean(config.okx?.key && config.okx?.secret && config.okx?.passphrase), hint: hint(config.okx?.key) },
+    lastDay: state.lastDay ?? null,
+    lastRun: state.lastRun ?? null,
+    positions: state.positions ?? [],
+    history: (state.history ?? []).slice(-50),
+    lastReport: state.lastReport ?? "",
+    coin: { lastBar: state.coin?.lastBar ?? null, positions: state.coin?.positions ?? [], pending: state.coin?.pending ?? [], lastReport: state.coin?.lastReport ?? "" },
+  };
+}
+
+async function handleScreener(req, res, url) {
+  const origin = req.headers.origin;
+  if (origin && origin !== `http://127.0.0.1:${port}` && origin !== `http://localhost:${port}`) {
+    sendJson(res, 403, { error: "허용되지 않은 출처입니다" });
+    return;
+  }
+  const keys = await readKeys();
+  const config = screenerOf(keys);
+  const route = `${req.method} ${url.pathname}`;
+
+  if (route === "GET /api/screener/status") {
+    sendJson(res, 200, await screenerStatus(config));
+    return;
+  }
+
+  // 보내지 않은 칸은 그대로 둔다. okx: null이면 모의투자 키를 지운다.
+  if (route === "POST /api/screener/config") {
+    const body = await readBody(req, 10_000);
+    if (typeof body.enabled === "boolean") config.enabled = body.enabled;
+    if (typeof body.preset === "string") {
+      if (!PRESETS[body.preset]) {
+        sendJson(res, 400, { error: "없는 운용 방식입니다" });
+        return;
+      }
+      config.preset = body.preset;
+    }
+    if (typeof body.demoTrading === "boolean") config.demoTrading = body.demoTrading;
+    if (body.okx === null) {
+      delete config.okx;
+      config.demoTrading = false;
+    } else if (body.okx && typeof body.okx === "object") {
+      const okx = Object.fromEntries(["key", "secret", "passphrase"].map((name) => [name, typeof body.okx[name] === "string" ? body.okx[name].trim() : ""]));
+      if (!okx.key || !okx.secret || !okx.passphrase || Object.values(okx).some((v) => v.length > 200)) {
+        sendJson(res, 400, { error: "API 키, 시크릿, 암호를 모두 넣으세요" });
+        return;
+      }
+      // 저장 전에 모의투자 계좌에서 실제로 되는지 확인한다(실계좌 키는 모의투자에서 거절된다).
+      try {
+        await demoAccount(okx);
+      } catch (error) {
+        sendJson(res, 400, { error: `OKX 모의투자 키 확인 실패: ${error.message}` });
+        return;
+      }
+      config.okx = okx;
+    }
+    if (config.demoTrading && !config.okx) config.demoTrading = false;
+    keys.screener = config;
+    await writeFile(keyFile, JSON.stringify(keys, null, 2), { mode: 0o600 });
+    sendJson(res, 200, await screenerStatus(config));
+    return;
+  }
+
+  // 지금 확인. 새로 끝난 장이 있으면 평소처럼 처리(알림·모의 주문)하고, 아니면 미리보기만 돌려준다.
+  if (route === "POST /api/screener/run") {
+    sendJson(res, 200, await screener.run({ manual: true }));
+    return;
+  }
+
+  if (route === "GET /api/screener/demo") {
+    if (!config.okx) {
+      sendJson(res, 400, { error: "모의투자 키가 없습니다" });
+      return;
+    }
+    sendJson(res, 200, await demoAccount(config.okx));
+    return;
+  }
+
+  sendJson(res, 404, { error: "없는 주소입니다" });
+}
+
 // ---------- 접근 확인 ----------
 // 1) 주소(Host)가 이 서버(127.0.0.1·localhost의 이 포트)가 아니면 거절한다. 다른 사이트가 자기 도메인을 127.0.0.1로
 //    돌려 이 서버를 부르는 방법(DNS 리바인딩)을 막는다.
@@ -792,6 +902,15 @@ const server = createServer(async (req, res) => {
     }
     return;
   }
+  if (requestUrl.pathname.startsWith("/api/screener/")) {
+    try {
+      await handleScreener(req, res, requestUrl);
+    } catch (error) {
+      if (res.headersSent) res.end();
+      else sendJson(res, 502, { error: String(error?.message ?? error) });
+    }
+    return;
+  }
   if (requestUrl.pathname.startsWith("/api/ai/")) {
     try {
       await handleAi(req, res, requestUrl);
@@ -826,10 +945,13 @@ const server = createServer(async (req, res) => {
 export function startServer(options = {}) {
   port = options.port ?? 5173;
   keyFile = options.keyFile ?? keyFile;
+  notifyLocal = options.notifyLocal ?? null;
   return new Promise((done, fail) => {
     server.once("error", fail);
     server.listen(port, "127.0.0.1", () => {
       server.off("error", fail);
+      // 켜 둔 동안 5분마다 새로 끝난 미국장이 있는지 보고 신호를 보낸다(설정에서 켰을 때만).
+      if (options.screener !== false) screener.start();
       done({ port, url: `http://127.0.0.1:${port}/` });
     });
   });

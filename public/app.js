@@ -4489,6 +4489,193 @@
 		input.click();
 	}
 
+	// ---------- 주식·코인 스크리너 ----------
+	async function screenerRequest(path, body) {
+		const response = await fetch(`/api/screener/${ path }`, {
+			method: body === undefined ? 'GET' : 'POST',
+			credentials: 'same-origin',
+			...(body === undefined ? {} : { headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body) }),
+		});
+		// 스크리너가 없는 서버는 JSON 대신 일반 404 페이지를 보낼 수도 있다.
+		if (path === 'status' && response.status === 404) return null;
+		if (!response.ok) {
+			const result = await response.json().catch(() => ({}));
+			throw new Error(result.error ?? `HTTP ${ response.status }`);
+		}
+		return response.json();
+	}
+
+	const coinStrategyNames = { oversold: '과매도 반등', lshape: 'ㄴ자', tail: '꼬리', ictLong: 'ICT 롱', ictShort: 'ICT 숏' };
+
+	function screenerBook(state) {
+		const { coin, strategies } = state;
+		const strategy = row => strategies[row.kind]?.name ?? coinStrategyNames[row.kind] ?? row.kind;
+		const item = (row, detail, ...extra) => el('li', {},
+			el('b', { text: `${ row.sym } · ${ strategy(row) }` }), ...extra, el('p', { class: 'hint', text: detail }));
+		const group = (title, rows) => el('details', {}, el('summary', { text: `${ title } (${ rows.length })` }),
+			rows.length ? el('ul', {}, ...rows) : el('p', { class: 'hint', text: '없음' }));
+		const recent = state.history.slice(-50).reverse();
+		return [
+			group('주식 보유', state.positions.map(p => item(p,
+				`${ p.day } 진입 · 진입가 ${ formatPrice(p.entry) } · ${ p.held }거래일 보유`))),
+			group('코인 보유', coin.positions.map(p => item(p, [
+				p.dir < 0 ? '숏' : '롱', `진입가 ${ formatPrice(p.entry) }`, `손절 ${ formatPrice(p.stop) }`,
+				...(p.tp == null ? [] : [`익절 ${ formatPrice(p.tp) }`]), `${ p.held }봉 보유`,
+			].join(' · ')))),
+			group('코인 대기', coin.pending.map(p => item(p,
+				`지정가 ${ formatPrice(p.entry) } · 손절 ${ formatPrice(p.stop) } · 취소선 ${ formatPrice(p.cancel) } · ${ p.waited }봉 대기`))),
+			group('최근 기록', recent.map(p => item(p,
+				`${ p.coin ? '코인' : '주식' } · ${ p.exitDay } 청산 · ${ formatPrice(p.entry) } → ${ formatPrice(p.exit) } · ${ p.why }`,
+				el('span', { class: p.ret > 0 ? 'up' : p.ret < 0 ? 'down' : '', text: formatPercent(p.ret * 100) })))),
+			el('details', {}, el('summary', { text: '마지막 보고서' }),
+				...screenerReports(state.lastReport, coin.lastReport)),
+		];
+	}
+
+	function screenerReports(stocks, coins) {
+		return [['주식', stocks], ['코인', coins]].map(([label, result]) => {
+			const text = typeof result === 'string' ? result : result?.report ?? result?.preview;
+			const title = result?.preview ? `${ label } 미리보기` : label;
+			return el('div', { class: 'screener-report' }, el('b', { text: title }),
+				el('pre', { text: text || (result?.started ? '다음 마감부터 확인합니다.' : '보고서가 없습니다.') }));
+		});
+	}
+
+	// 처리 도중 설정 창을 다시 열어도 저장·실행이 끝난 뒤의 상태를 읽는다.
+	let screenerPending;
+	function screenerSection() {
+		const box = el('section', { class: 'sync screener' });
+		box.hidden = true;
+		if (window.chartdeskApp?.platform === 'android' || window.ChartDeskNative) return box;
+
+		const message = el('p', { class: 'hint', role: 'status', 'aria-live': 'polite' });
+		const controls = el('fieldset', { 'aria-label': '스크리너 설정' });
+		const account = el('div', { class: 'hint' });
+		const results = el('div', {});
+		const book = el('div', { class: 'screener-book' });
+		const enabled = el('input', { type: 'checkbox' });
+		const demo = el('input', { type: 'checkbox' });
+		const modes = el('div', { class: 'screener-modes', role: 'group', 'aria-label': '운용 방식' });
+		const radios = [];
+		const keys = ['API 키', '시크릿', '암호'].map(label => el('input', {
+			type: 'password', placeholder: label, 'aria-label': `OKX ${ label }`, autocomplete: 'off', spellcheck: 'false',
+		}));
+		const button = (text, onclick) => el('button', { class: 'text-btn', text, onclick });
+		const saveKeys = button('키 저장', () => save({ okx: { key: keys[0].value.trim(), secret: keys[1].value.trim(), passphrase: keys[2].value.trim() } }));
+		const keyForm = el('div', { class: 'sync-row screener-keys' }, ...keys, saveKeys);
+		const hint = el('span', { class: 'hint' });
+		const savedKey = el('div', { class: 'sync-row' }, hint, button('키 지우기', () => save({ okx: null })));
+		let state;
+
+		function addModes(presets) {
+			const percent = ratio => Number((ratio * 100).toFixed(2));
+			for (const [id, preset] of Object.entries(presets)) {
+				const { size, max, coin } = preset;
+				const slots = coin
+					? `주식 진입 ${ percent(size) }%·최대 ${ max }개 / 코인 진입 ${ percent(coin.size) }%·최대 ${ coin.max }개`
+					: `진입 ${ percent(size) }% · 최대 ${ max }개 (주식·코인 공용 자리)`;
+				const exposure = size * max + (coin ? coin.size * coin.max : 0);
+				const radio = el('input', { type: 'radio', name: 'screener-preset', value: id });
+				radio.addEventListener('change', () => save({ preset: id }));
+				radios.push(radio);
+				modes.append(el('label', {}, radio, el('span', {}, el('b', { text: preset.name }),
+					el('small', { text: `${ slots } · 최대 노출 ${ percent(exposure) }%` }),
+					...(preset.note ? [el('small', { class: id === 'aggressive' ? 'down' : '', text: preset.note })] : []))));
+			}
+		}
+
+		function drawSettings() {
+			enabled.checked = state.enabled;
+			radios.forEach(radio => { radio.checked = radio.value === state.preset; });
+			demo.checked = state.okx.connected && state.demoTrading;
+			demo.disabled = !state.okx.connected;
+			hint.textContent = `연결됨 ${ state.okx.hint }`;
+			savedKey.hidden = !state.okx.connected;
+			keyForm.hidden = state.okx.connected;
+		}
+
+		async function loadAccount() {
+			account.replaceChildren();
+			if (!state.okx.connected) return;
+			// 늦게 도착한 이전 계좌 응답은 이미 분리한 표시 칸만 갱신한다.
+			const line = el('p', { class: 'hint', text: '모의 계좌 자산 조회 중…' });
+			account.append(line);
+			try {
+				const { equity } = await screenerRequest('demo');
+				line.textContent = `모의 계좌 자산 ${ formatPrice(equity, 2) } USDT`;
+			}
+			catch (error) {
+				line.textContent = error.message;
+			}
+		}
+
+		function showState(next) {
+			state = next;
+			box.hidden = !state;
+			if (!state) return;
+			if (!radios.length) addModes(state.presets);
+			drawSettings();
+			book.replaceChildren(...screenerBook(state));
+		}
+
+		async function loadStatus() {
+			showState(await screenerRequest('status'));
+			if (!state) return;
+			loadAccount();
+		}
+
+		async function action(progress, work) {
+			if (screenerPending) return;
+			controls.disabled = true;
+			message.textContent = progress;
+			try {
+				screenerPending = work();
+				await screenerPending;
+			}
+			catch (error) {
+				if (state) drawSettings();
+				message.textContent = error.message;
+			}
+			finally {
+				screenerPending = null;
+				controls.disabled = false;
+			}
+		}
+
+		function save(body) {
+			return action('저장 중…', async () => {
+				showState(await screenerRequest('config', body));
+				if ('okx' in body) {
+					keys.forEach(input => { input.value = ''; });
+					loadAccount();
+				}
+				message.textContent = '저장했습니다.';
+			});
+		}
+
+		const run = button('지금 확인', () => action('주식·코인 확인 중…', async () => {
+			const { stocks, coins } = await screenerRequest('run', {});
+			results.replaceChildren(...screenerReports(stocks, coins));
+			if (stocks.fresh || coins.fresh) await loadStatus();
+			message.textContent = '확인했습니다.';
+		}));
+		enabled.addEventListener('change', () => save({ enabled: enabled.checked }));
+		demo.addEventListener('change', () => save({ demoTrading: demo.checked }));
+		controls.append(field('스크리너 켜기', enabled), el('b', { text: '운용 방식' }), modes,
+			el('b', { text: 'OKX 모의투자 키' }), keyForm, savedKey, field('모의 자동매매', demo), account,
+			el('div', { class: 'sync-row' }, run));
+		box.append(el('p', { class: 'title', text: '주식·코인 스크리너' }),
+			el('p', { class: 'hint', text: '실계좌 주문은 없습니다. 이 PC에서 ChartDesk가 켜져 있는 동안 미국장 마감 5분 뒤와 4시간봉 마감마다 확인하고, 연결한 텔레그램·디스코드와 윈도우 알림으로 보냅니다.' }),
+			el('p', { class: 'hint', text: '코인은 ICT 롱(20종)과 ㄴ자(8종)만 자동매매하고, 과매도·꼬리·ICT 숏은 참고 알림만 보냅니다.' }),
+			controls, message, results, book);
+		Promise.resolve(screenerPending).catch(() => {}).then(loadStatus).catch(error => {
+			box.hidden = false;
+			controls.hidden = true;
+			message.textContent = error.message;
+		});
+		return box;
+	}
+
 	// ---------- 메시지 알림 ----------
 	// 기기별 전송 여부는 동기화와 설정 내보내기에 넣지 않는다.
 	const NOTIFY_DEVICE_KEY = 'chartdesk-notify-device';
@@ -4974,6 +5161,7 @@
 			el('p', { class: 'hint', text: '지표, 작도, 관심종목, 알림, 테마, AI 창 설정을 파일로 옮깁니다. AI API 키는 들어가지 않습니다. 가져오면 지금 설정을 덮어쓰고 화면을 다시 불러옵니다.' }),
 			syncSection(),
 			notifySection(),
+			screenerSection(),
 			version,
 			el('button', { class: 'menu-option', 'data-action': 'changelog', text: '업데이트 내역', onclick: () => window.ChartDeskLab?.openChangelog() }),
 		];
