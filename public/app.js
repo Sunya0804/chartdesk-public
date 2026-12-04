@@ -4665,7 +4665,7 @@
 			el('b', { text: 'OKX 모의투자 키' }), keyForm, savedKey, field('모의 자동매매', demo), account,
 			el('div', { class: 'sync-row' }, run));
 		box.append(el('p', { class: 'title', text: '주식·코인 스크리너' }),
-			el('p', { class: 'hint', text: '실계좌 주문은 없습니다. 이 PC에서 ChartDesk가 켜져 있는 동안 미국장 마감 5분 뒤와 4시간봉 마감마다 확인하고, 연결한 텔레그램·디스코드와 윈도우 알림으로 보냅니다.' }),
+			el('p', { class: 'hint', text: '이 PC에서 ChartDesk가 켜져 있으면 실계좌 주문 없이 미국장 마감 5분 뒤와 코인 4시간봉 마감마다 신호를 확인합니다. 봉 마감 사이에도 코인 가격을 1분마다 확인해 예정된 진입가·손절가·익절가·불타기 가격에 닿으면 연결한 텔레그램·디스코드와 윈도우로 알림을 보냅니다.' }),
 			el('p', { class: 'hint', text: '코인은 ICT 롱(20종)과 ㄴ자(8종)만 자동매매하고, 과매도·꼬리·ICT 숏은 참고 알림만 보냅니다.' }),
 			controls, message, results, book);
 		Promise.resolve(screenerPending).catch(() => {}).then(loadStatus).catch(error => {

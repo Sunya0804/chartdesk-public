@@ -3,7 +3,7 @@
 // 실제 돈으로 주문하는 경로는 없다. OKX 계정 요청에는 항상 모의투자 머리말(x-simulated-trading: 1)을 붙인다.
 // 안드로이드 앱(android/.../Screener.java)이 같은 규칙을 Java로 옮겨 쓴다. 규칙을 바꾸면 둘 다 고친다.
 import { createHmac } from "node:crypto";
-import { BAR, ICT_COINS, evaluateCoins, formatCoinReport, loadCoin, openFromEntry } from "./screener-coins.mjs";
+import { BAR, ICT_COINS, evaluateCoins, formatCoinReport, loadCoin, loadMinutes, openFromEntry, watchCoins } from "./screener-coins.mjs";
 
 export const SECTORS = {
   반도체: ["NVDA", "AMD", "AVGO", "TSM", "MU", "QCOM", "INTC", "AMAT", "LRCX", "ASML"],
@@ -426,6 +426,30 @@ export function createScreener({ settings, loadState, saveState, broadcast, noti
     return { fresh: true, lastBar, report, sent };
   }
 
+  // 장중 감시: 마감 때 세운 계획 가격에 닿으면 다음 마감을 기다리지 않고 1분 안에 알린다. 불타기는 바로 산다.
+  async function watch() {
+    const state = await loadState();
+    const book = state.coin;
+    const syms = [...new Set([...(book?.positions ?? []), ...(book?.pending ?? [])].map((p) => p.sym))];
+    if (!book?.lastBar || !syms.length) return;
+    const config = await settings();
+    const preset = PRESETS[config.preset] ?? PRESETS.balanced, coinPreset = preset.coin ? { ...preset, ...preset.coin } : preset;
+    const minutes = {};
+    for (const sym of syms) minutes[sym] = (await loadMinutes(sym).catch(() => [])).filter((m) => m.time >= book.lastBar + BAR);
+    const free = coinPreset.max - (preset.coin ? 0 : state.positions?.length ?? 0) - book.positions.length - book.positions.filter((p) => p.added).length - (book.pending?.length ?? 0);
+    const { alerts, adds } = watchCoins(book, minutes, { pyramid: coinPreset.pyramid ?? 0, free });
+    if (!alerts.length) return;
+    let lines = alerts;
+    if (adds.length && config.demoTrading && config.okx?.key) {
+      const demo = await demoCoins(config.okx, { exits: [], cancels: [], keep: adds, entries: [] }, coinPreset).catch((error) => ({ lines: [`모의투자 오류: ${error.message}`] }));
+      lines = [...alerts, ...demo.lines];
+    }
+    await saveState({ ...state, coin: book });
+    const title = `ChartDesk 코인 가격 도달 · ${alerts.length}건`;
+    await broadcast(title, lines.join("\n"));
+    notifyLocal?.(title, alerts.join(" · "));
+  }
+
   /** manual: 지금 확인. 이미 처리한 봉이면 상태와 주문은 그대로 두고 미리보기만 돌려준다. */
   const run = ({ manual = false } = {}) => serial(async () => ({ stocks: await stocks({ manual }), coins: await coins({ manual }) }));
 
@@ -434,6 +458,7 @@ export function createScreener({ settings, loadState, saveState, broadcast, noti
     try {
       if (!(await settings()).enabled) return;
       await serial(() => coins({ manual: false }));
+      await serial(watch);
       // 야후는 5분에 한 번만 묻는다.
       if (Date.now() - lastStockCheck >= 5 * 60_000) {
         lastStockCheck = Date.now();

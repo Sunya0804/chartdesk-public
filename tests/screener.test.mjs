@@ -2,7 +2,7 @@ import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { createHmac } from 'node:crypto';
 import { evaluate, formatReport, okxSign, dayOf, PRESETS } from '../screener.mjs';
-import { evaluateCoins, openFromEntry, BAR } from '../screener-coins.mjs';
+import { evaluateCoins, openFromEntry, watchCoins, BAR } from '../screener-coins.mjs';
 
 const DAY = 86400, START = Date.UTC(2025, 0, 2) / 1000 + 14.5 * 3600;
 // 꾸준히 오르는 일봉. tweak(i, bar)로 원하는 봉만 바꾼다.
@@ -141,4 +141,23 @@ test('불타기: 진입가+2 ATR에 닿으면 한 번만 추가하고, 청산 �
 	// 자리가 없으면 추가하지 않는다.
 	const full = Array.from({ length: 7 }, (_, k) => openFromEntry({ sym: `Z${k}`, kind: 'lshape', dir: 1, entry: 100, stop: 92, atr: 2 }, rise[239].time));
 	assert.equal(evaluateCoins({ BTC: rise, SOL: rise }, { positions: [position, ...full] }, 8, 0, 2).adds.length, 0);
+});
+
+test('장중 감시: 계획 가격에 닿은 1분봉이 있으면 한 번만 알리고, 불타기는 바로 적는다', () => {
+	const book = {
+		positions: [{ sym: 'SOL', kind: 'ictLong', dir: 1, entry: 100, stop: 95, atr: 2 }],
+		pending: [{ sym: 'ETH', kind: 'ictLong', dir: 1, entry: 50, stop: 48 }],
+	};
+	const minutes = { SOL: [{ time: 1, high: 104.5, low: 101, close: 104 }], ETH: [{ time: 1, high: 52, low: 49.9, close: 50 }] };
+	const first = watchCoins(book, minutes, { pyramid: 2, free: 1 });
+	assert.equal(first.adds.length, 1);
+	assert.equal(book.positions[0].added.price, 104);
+	assert.ok(first.alerts.some((a) => a.startsWith('[불타기] SOL')));
+	assert.ok(first.alerts.some((a) => a.startsWith('[지정가 도달] ETH')));
+	assert.deepEqual(watchCoins(book, minutes, { pyramid: 2, free: 1 }).alerts, []);
+	// 손절선에 닿으면 알리고, 자리가 없으면 불타기는 하지 않는다.
+	const other = { positions: [{ sym: 'BTC', kind: 'ictLong', dir: 1, entry: 100, stop: 95, atr: 2 }] };
+	const hit = watchCoins(other, { BTC: [{ time: 1, high: 110, low: 94, close: 96 }] }, { pyramid: 2, free: 0 });
+	assert.equal(hit.adds.length, 0);
+	assert.ok(hit.alerts[0].startsWith('[손절가 도달] BTC'));
 });
