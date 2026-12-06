@@ -65,8 +65,8 @@ test('자리가 모자라면 남는 신호는 건너뛰고, 추세 신호를 먼
 	assert.deepEqual(r.entries.map(e => e.sym), ['PLTR']);
 	assert.deepEqual(r.skipped.map(e => e.sym), ['AAPL']);
 	const text = formatReport({ session: sessionOf(ibsBars), result: r, preset: PRESETS.basic, prices: { PLTR: 320 } });
-	assert.match(text, /\[매수\] PLTR 50일선 추세/);
-	assert.match(text, /\[자리 없음\] AAPL/);
+	assert.match(text, /🟢 매수 · PLTR 50일선 추세/);
+	assert.match(text, /⏸ 자리 없음: AAPL/);
 	assert.match(text, /전체 자리 8\/8/);
 });
 
@@ -118,7 +118,7 @@ test('검증에서 손실난 코인 전략은 참고로만 알리고, 추천 방
   const result = { last: 1.7e9, btcTrend: '하락', exits: [], fills: [], cancels: [], entries: [], skipped: [], keep: [], waiting: [],
     notices: [{ sym: 'SOL', kind: 'oversold', dir: 1, entry: 100, stop: 94, tp: 106 }] };
   const text = formatCoinReport(result, 0, { ...PRESETS.balanced, ...PRESETS.balanced.coin, coin: PRESETS.balanced.coin });
-  assert.match(text, /\[참고·자동매매 안 함\] SOL 과매도 반등 롱/);
+  assert.match(text, /ℹ️ 참고\(자동매매 안 함\) · SOL 과매도 반등 롱/);
   assert.match(text, /코인 자리 0\/8/);
   assert.equal(PRESETS.balanced.size * PRESETS.balanced.max + PRESETS.balanced.coin.size * PRESETS.balanced.coin.max <= 4, true);
 });
@@ -131,7 +131,7 @@ test('불타기: 진입가+2 ATR에 닿으면 한 번만 추가하고, 청산 �
 	const r = evaluateCoins({ BTC: rise, SOL: rise }, { positions: [position] }, 8, 0, 2);
 	assert.equal(r.adds.length, 1);
 	assert.equal(r.keep[0].added.price, 104); // 240번 봉 고가 103, 241번 봉에서 104에 닿음
-	assert.match(formatCoinReport(r, 2, { ...PRESETS.pyramid, ...PRESETS.pyramid.coin, coin: PRESETS.pyramid.coin }), /\[불타기\] SOL ㄴ자 · 104/);
+	assert.match(formatCoinReport(r, 2, { ...PRESETS.pyramid, ...PRESETS.pyramid.coin, coin: PRESETS.pyramid.coin }), /➕ 불타기 · SOL ㄴ자 · 104/);
 	// 이미 추가한 포지션은 다시 추가하지 않고, 손절 때 추가분 수익률을 따로 낸다.
 	const drop = coinBars(260, (i, b) => { if (i >= 240 && i < 250) { b.high = 100 + (i - 239) * 3; b.close = b.high - 1; b.low = b.high - 2; } if (i >= 250) { b.high = 80; b.low = 70; b.close = 75; } });
 	const later = evaluateCoins({ BTC: drop, SOL: drop }, { positions: [r.keep[0]] }, 8, 0, 2);
@@ -152,12 +152,129 @@ test('장중 감시: 계획 가격에 닿은 1분봉이 있으면 한 번만 알
 	const first = watchCoins(book, minutes, { pyramid: 2, free: 1 });
 	assert.equal(first.adds.length, 1);
 	assert.equal(book.positions[0].added.price, 104);
-	assert.ok(first.alerts.some((a) => a.startsWith('[불타기] SOL')));
-	assert.ok(first.alerts.some((a) => a.startsWith('[지정가 도달] ETH')));
+	assert.ok(first.alerts.some((a) => a.startsWith('➕ 불타기 · SOL')));
+	assert.ok(first.alerts.some((a) => a.startsWith('🔔 지정가 도달 · ETH')));
 	assert.deepEqual(watchCoins(book, minutes, { pyramid: 2, free: 1 }).alerts, []);
 	// 손절선에 닿으면 알리고, 자리가 없으면 불타기는 하지 않는다.
 	const other = { positions: [{ sym: 'BTC', kind: 'ictLong', dir: 1, entry: 100, stop: 95, atr: 2 }] };
 	const hit = watchCoins(other, { BTC: [{ time: 1, high: 110, low: 94, close: 96 }] }, { pyramid: 2, free: 0 });
 	assert.equal(hit.adds.length, 0);
-	assert.ok(hit.alerts[0].startsWith('[손절가 도달] BTC'));
+	assert.ok(hit.alerts[0].startsWith('🛑 손절가 도달 · BTC'));
+});
+
+test('매수 알림에 매수 지정가와 걸어 둘 매도 지정가·손절을 같이 적는다', async () => {
+	const { formatCoinReport } = await import('../screener-coins.mjs');
+	const result = { last: 1.7e9, btcTrend: '상승', exits: [], fills: [], cancels: [], skipped: [], keep: [], waiting: [], notices: [],
+		entries: [{ sym: 'BTC', kind: 'ictLong', dir: 1, entry: 100, stop: 95, cancel: 120, atr: 2, limit: true }, { sym: 'SOL', kind: 'lshape', dir: 1, entry: 200, stop: 184, atr: 4 }] };
+	const coin = formatCoinReport(result, 2, { ...PRESETS.balanced, ...PRESETS.balanced.coin, coin: PRESETS.balanced.coin });
+	assert.match(coin, /🟢 지정가 매수 · BTC ICT 롱\n💰 살 때: 지정가 100\.00\n   ⌛ 2일 안에 안 닿거나 120\.00 넘으면 주문 취소\n🛑 손절: 95\.0000 \(-5\.0%\)\n📈 팔 때: 105\.00\(\+1R\) 넘은 뒤 고점에서 6\.0000 내려오면\n   ↳ 거래소 트레일링 스탑: 활성가 105\.00 · 되돌림 6\.0000\n🎯 \(선택\) 절반만 익절 지정가 125\.00 \(\+25\.0%\)[^\n]*\n🕒 보유: 보통 1일/);
+	assert.match(coin, /🟢 매수 · SOL ㄴ자\n💰 살 때: 지금 200\.00 근처 \(지정가 201\.00까지\)\n🛑 손절: 184\.00 \(-8\.0%\)[^\n]*\n📈 팔 때: 고점에서 16\.0000 내려오면\n[^\n]*되돌림 16\.0000[^\n]*\n🎯 \(선택\) 절반만 익절 지정가 232\.00 \(\+16\.0%\)[^\n]*\n🕒 보유: 보통 4일/);
+	const ibsBars = series(220, (i, b) => { if (i === 219) { b.high = b.close + 5; b.low = b.close - 0.5; } });
+	const trendBars = series(220, (i, b) => { if (i === 218) { b.close = 150; b.low = 149; b.high = 151; } });
+	const r = evaluate({ AAPL: ibsBars, PLTR: trendBars }, [], PRESETS.balanced, sessionOf(ibsBars));
+	const stock = formatReport({ session: sessionOf(ibsBars), result: r, preset: PRESETS.balanced });
+	assert.match(stock, /🟢 매수 · AAPL IBS 눌림\n💰 살 때: 지정가 319\.00 \(319\.96까지\)\n📈 팔 때: 지정가 [\d.]+ \(\+[\d.]+%, 오늘 고가\+1 ATR\) · 사자마자 걸어 두기\n   ↳ 그 전에 종가가 324\.00\(오늘 고가\) 위로 마감하면/);
+	assert.match(stock, /🟢 매수 · PLTR 50일선 추세\n💰 살 때:[^\n]*\n🛑 손절: 종가가 50일선[^\n]*\n   ↳ 걸어 둘 손절 [\d.]+ \(50일선 −2%\)[^\n]*\n📈 팔 때: 익절 지정가 없음/);
+});
+
+test('스크리닝 시작·종료를 알린다', async () => {
+	const { createScreener } = await import('../screener.mjs');
+	const sent = [];
+	const screener = createScreener({ settings: async () => ({ enabled: true }), loadState: async () => ({}), saveState: async () => {}, broadcast: async (title, body) => sent.push(body) });
+	await screener.announce(true, '설정에서 켬');
+	await screener.announce(false, '앱 종료');
+	assert.match(sent[0], /^▶ 스크리닝 시작 \(설정에서 켬\) · 추천/);
+	assert.match(sent[0], /코인 20종\(ㄴ자는 8종\)/);
+	assert.match(sent[1], /^■ 스크리닝 종료 \(앱 종료\)/);
+});
+
+test('매수 신호 차트에 매수·손절·익절 가격선과 예상 경로를 그린다', async () => {
+	const { stockChartSvg } = await import('../screener.mjs');
+	const { coinChartSvg } = await import('../screener-coins.mjs');
+	const bars = series(80);
+	const svgs = {
+		ict: coinChartSvg({ sym: 'BTC', kind: 'ictLong', dir: 1, entry: 175, stop: 170, cancel: 185, atr: 2 }, bars),
+		lshape: coinChartSvg({ sym: 'SOL', kind: 'lshape', dir: 1, entry: 179, stop: 171, atr: 2 }, bars),
+		ibs: stockChartSvg({ sym: 'NVDA', kind: 'ibs', price: 179, target: 180, atr: 2 }, bars),
+		trend: stockChartSvg({ sym: 'PLTR', kind: 'trend', price: 179, stopLine: 170, atr: 2 }, bars),
+	};
+	for (const [kind, svg] of Object.entries(svgs)) {
+		assert.match(svg, /^<svg [^>]*width="1080" height="640"/, kind);
+		assert.doesNotMatch(svg, /NaN|undefined|Infinity/, kind);
+		assert.equal((svg.match(/<polyline /g) ?? []).length, 2, kind);
+		assert.match(svg, /예상 시나리오 \(보장 아님\)/, kind);
+	}
+	assert.match(svgs.ict, /매수 지정가.*?175\.00/s);
+	assert.match(svgs.ict, /절반 익절.*?200\.00/s); // 175 + 5R(5)
+	assert.match(svgs.ibs, /매도 지정가.*?182\.00/s); // 오늘 고가 + 1 ATR
+	assert.match(svgs.trend, /손절.*?166\.60/s); // 50일선 −2%
+});
+
+test('매수 신호가 있으면 차트 사진을 같이 보내고, 그림이 실패해도 글은 보낸다', async () => {
+	const { createScreener } = await import('../screener.mjs');
+	for (const renderImage of [async () => Buffer.from('png'), async () => { throw new Error('gpu'); }]) {
+		const calls = [];
+		const screener = createScreener({ settings: async () => ({ enabled: true }), loadState: async () => ({}), saveState: async () => {}, broadcast: async (...args) => calls.push(args), renderImage });
+		await screener.announce(true, '테스트');
+		assert.equal(calls.length, 1);
+	}
+});
+
+test('실계좌 읽기 전용 키는 권한이 정확히 read_only일 때만 받고, GET으로 정해진 주소만 부른다', async (t) => {
+	const { checkReadKey, okxReadGet } = await import('../screener.mjs');
+	const calls = [];
+	let perm = 'read_only,trade';
+	t.mock.method(globalThis, 'fetch', async (url, init = {}) => {
+		calls.push({ url: String(url), init });
+		return new Response(JSON.stringify({ code: '0', data: [{ perm, uid: '123456789', ip: '' }] }));
+	});
+	const creds = { key: 'k-read', secret: 's-secret', passphrase: 'p-pass' };
+	await assert.rejects(checkReadKey(creds), /'읽기'만/);
+	perm = 'read_only';
+	assert.deepEqual(await checkReadKey(creds), { perm: 'read_only', ipBound: false, uidTail: '6789' });
+	for (const call of calls) {
+		assert.equal(call.init.method ?? 'GET', 'GET');
+		assert.equal(call.init.body, undefined);
+		assert.equal(call.init.headers['x-simulated-trading'], undefined);
+	}
+	await assert.rejects(okxReadGet(creds, '/api/v5/trade/order'), /읽기 전용 주소가 아닙니다/);
+	assert.equal(calls.length, 2);
+});
+
+test('읽기 전용 계좌 상태에는 키·시크릿·암호가 없다', async (t) => {
+	const { readAccountStatus } = await import('../screener.mjs');
+	t.mock.method(globalThis, 'fetch', async (url) => {
+		const path = new URL(url).pathname;
+		const data = path.endsWith('/config') ? [{ perm: 'read_only', uid: '99887766', ip: '1.2.3.4' }]
+			: path.endsWith('/balance') ? [{ details: [{ ccy: 'USDT', eq: '1000', availBal: '800' }] }]
+			: [{ instId: 'BTC-USDT-SWAP', pos: '2', avgPx: '90000', upl: '-12.5', lever: '3' }, { instId: 'ETH-USDT-SWAP', pos: '0' }];
+		return new Response(JSON.stringify({ code: '0', data }));
+	});
+	const creds = { key: 'KEY-status-test', secret: 'SECRET-status-test', passphrase: 'PASS-status-test' };
+	const status = await readAccountStatus(creds);
+	assert.deepEqual(status, { connected: true, perm: 'read_only', ipBound: true, uidTail: '7766', equity: 1000, available: 800, positions: [{ instId: 'BTC-USDT-SWAP', pos: 2, avgPx: 90000, upl: -12.5, lever: 3 }] });
+	const text = JSON.stringify(status);
+	for (const value of Object.values(creds)) assert.equal(text.includes(value), false);
+	assert.deepEqual(await readAccountStatus(undefined), { connected: false });
+});
+
+test('실계좌 자산을 알면 진입 금액·수량과 내 계좌를 적고, 모르면 예전 알림 그대로다', async () => {
+	const { formatCoinReport } = await import('../screener-coins.mjs');
+	const preset = { ...PRESETS.pyramid, ...PRESETS.pyramid.coin, coin: PRESETS.pyramid.coin };
+	const result = { last: 1.7e9, btcTrend: '상승', exits: [], fills: [], cancels: [], skipped: [], keep: [], waiting: [], notices: [],
+		entries: [{ sym: 'BTC', kind: 'ictLong', dir: 1, entry: 100, stop: 95, cancel: 120, atr: 2, limit: true }] };
+	const account = { equity: 10000, available: 7000, positions: [{ instId: 'SOL-USDT-SWAP', pos: 5, avgPx: 150, upl: 12.3, lever: 3 }] };
+	const plain = formatCoinReport(result, 1, preset);
+	const sized = formatCoinReport(result, 1, preset, account);
+	assert.doesNotMatch(plain, /💵|💼/);
+	assert.match(sized, /⌛ 2일 안에[^\n]*\n💵 넣을 금액: 3,000 USDT \(총자산 10,000의 30%\) · 수량 ≈ 30 BTC\n🛑 손절/);
+	assert.match(sized, /➕ 불타기: [^\n]*한 번 더 \(3,000 USDT\)/);
+	assert.match(sized, /💼 내 계좌: 총 10,000 USDT · 주문 가능 7,000 USDT\n   · SOL-USDT-SWAP 5계약 · 평단 150\.00 · 미실현 \+12\.3 USDT · 3배/);
+	assert.equal(sized.replace(/\n💵[^\n]*/g, '').replace(/ \(3,000 USDT\)/g, '').replace(/\n💼[\s\S]*$/, ''), plain);
+	const ibsBars = series(220, (i, b) => { if (i === 219) { b.high = b.close + 5; b.low = b.close - 0.5; } });
+	const r = evaluate({ AAPL: ibsBars }, [], PRESETS.balanced, sessionOf(ibsBars));
+	const args = { session: sessionOf(ibsBars), result: r, preset: PRESETS.balanced };
+	assert.doesNotMatch(formatReport(args), /💵/);
+	assert.match(formatReport({ ...args, account }), /💰 살 때: 지정가 319\.00[^\n]*\n💵 넣을 금액: 1,000 USDT \(총자산 10,000의 10%\) · 수량 ≈ 3\.13 AAPL\n📈 팔 때/);
+	assert.doesNotMatch(formatReport({ ...args, account: { equity: 0, available: 0, positions: [] } }), /💵/);
 });

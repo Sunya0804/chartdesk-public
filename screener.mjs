@@ -3,7 +3,8 @@
 // 실제 돈으로 주문하는 경로는 없다. OKX 계정 요청에는 항상 모의투자 머리말(x-simulated-trading: 1)을 붙인다.
 // 안드로이드 앱(android/.../Screener.java)이 같은 규칙을 Java로 옮겨 쓴다. 규칙을 바꾸면 둘 다 고친다.
 import { createHmac } from "node:crypto";
-import { BAR, ICT_COINS, evaluateCoins, formatCoinReport, loadCoin, loadMinutes, openFromEntry, watchCoins } from "./screener-coins.mjs";
+import { fmtPrice, signalChartSvg } from "./signal-chart.mjs";
+import { BAR, COINS, ICT_COINS, amountLine, atrOf, coinChartSvg, evaluateCoins, formatCoinReport, loadCoin, loadMinutes, openFromEntry, watchCoins } from "./screener-coins.mjs";
 
 export const SECTORS = {
   반도체: ["NVDA", "AMD", "AVGO", "TSM", "MU", "QCOM", "INTC", "AMAT", "LRCX", "ASML"],
@@ -11,8 +12,11 @@ export const SECTORS = {
   고변동성장: ["TSLA", "PLTR", "COIN", "MSTR", "HOOD"],
 };
 export const STRATEGIES = {
-  ibs: { name: "IBS 눌림", sectors: ["반도체", "빅테크"], maxHold: 5 },
-  trend: { name: "50일선 추세", sectors: ["반도체", "고변동성장"], maxHold: 300 },
+  // typical: 2020-06~ 백테스트 보유 기간(chartdesk-quant/claude/bt/holding-stocks.cjs).
+  // limitAtr: 사자마자 걸어 둘 매도 지정가 = 신호일 고가 + limitAtr×ATR. 고가 그대로(+0)는 건당 +0.59→+0.30%로 나빴고 +1 ATR은 +0.51%(univ-stock/out.txt).
+  ibs: { name: "IBS 눌림", sectors: ["반도체", "빅테크"], maxHold: 5, limitAtr: 1, typical: "보통 3거래일 · 길어야 5거래일" },
+  // 고정 익절(+2~+10 ATR, +10~+50%)은 모두 50일선 청산보다 나빠 걸지 않는다.
+  trend: { name: "50일선 추세", sectors: ["반도체", "고변동성장"], maxHold: 300, typical: "보통 4거래일(대부분 금방 손절) · 4번 중 1번은 15거래일 넘게, 10번 중 1번은 50거래일 넘게" },
 };
 // size: 진입마다 자산의 몇 배(명목), max: 동시에 들 수 있는 포지션 수.
 // coin이 있으면 코인은 자리를 따로 쓴다(주식과 코인 상관이 낮아 나눠 담는 편이 낙폭이 작았다). note는 화면 안내 문구.
@@ -41,7 +45,7 @@ export function sma(values, n) {
 }
 
 export const dayOf = (time) => new Date(time * 1000).toISOString().slice(0, 10);
-const fmt = (value) => (value >= 100 ? value.toFixed(2) : value.toPrecision(4));
+const fmt = (value) => (value >= 1000 ? value.toLocaleString("en-US", { maximumFractionDigits: 1 }) : value >= 100 ? value.toFixed(2) : value.toPrecision(4));
 const pct = (value) => `${value >= 0 ? "+" : ""}${(value * 100).toFixed(1)}%`;
 
 /**
@@ -80,9 +84,9 @@ export function evaluate(series, positions, preset, session, taken = 0) {
       const m50 = sma(closes, 50), m200 = sma(closes, 200);
       if (kind === "ibs") {
         const range = bar.high - bar.low, ibs = range > 0 ? (bar.close - bar.low) / range : null;
-        if (closes[i] > m200[i] && ibs !== null && ibs < 0.2) candidates.push({ sym, kind, day: session, price: bar.close, ibs, target: bar.high });
+        if (closes[i] > m200[i] && ibs !== null && ibs < 0.2) candidates.push({ sym, kind, day: session, price: bar.close, ibs, target: bar.high, atr: atrOf(bars).at(-1) });
       } else if (m50[i] > m200[i] && closes[i] > m50[i] && closes[i - 1] <= m50[i - 1]) {
-        candidates.push({ sym, kind, day: session, price: bar.close, stopLine: m50[i] });
+        candidates.push({ sym, kind, day: session, price: bar.close, stopLine: m50[i], atr: atrOf(bars).at(-1) });
       }
     }
   }
@@ -99,26 +103,65 @@ export function evaluate(series, positions, preset, session, taken = 0) {
   return { exits, keep, holding, entries: candidates.slice(0, room), skipped: candidates.slice(room) };
 }
 
-/** 알림 본문. prices는 OKX 현재가 { 종목: 가격 }. */
-export function formatReport({ session, result, preset, prices = {}, demo = null, taken = 0 }) {
-  const lines = [`${session} 미국장 마감 기준 · ${preset.name}(진입당 자산 ${preset.size * 100}%, 최대 ${preset.max}개)`];
-  for (const x of result.exits) lines.push(`[매도] ${x.sym} ${STRATEGIES[x.kind].name} · ${x.why} · ${pct(x.ret)} (${x.day} 진입)`);
-  for (const e of result.entries) {
-    const now = prices[e.sym], gap = now ? ` · OKX 현재 ${fmt(now)} (${pct(now / e.price - 1)})` : "";
-    const exit = e.kind === "ibs" ? `매도: 이후 종가가 ${fmt(e.target)}(오늘 고가) 위로 마감하면, 아니면 5거래일째 종가` : `손절: 종가가 50일선(지금 ${fmt(e.stopLine)}) 아래로 마감하면`;
-    lines.push(`[매수] ${e.sym} ${STRATEGIES[e.kind].name} · 기준가 ${fmt(e.price)}${gap}\n  ${exit}`);
+/** 주식 매수 신호 차트(SVG, 일봉). 시나리오 날짜 수는 보유 기간 백테스트 중앙값(IBS 3일, 추세 4일·길면 15일+) 근처. */
+export function stockChartSvg(e, bars) {
+  const levels = [{ price: e.price, to: e.price * 1.003, label: "매수 가격대", color: "#26a69a" }];
+  let paths, subtitle, ahead;
+  if (e.kind === "ibs") {
+    const limit = e.target + STRATEGIES.ibs.limitAtr * e.atr;
+    levels.push({ price: limit, to: e.price, label: "매도 지정가", color: "#4f8ff7" }, { price: e.target, label: "오늘 고가", color: "#f0b429", dash: true });
+    paths = [{ color: "#4f8ff7", label: "매도 지정가 도달", points: [[1, e.target], [2, limit]] }, { color: "#9aa3b5", label: "5일째 정리", points: [[2, e.price * 0.99], [5, e.price]] }];
+    subtitle = `${fmtPrice(e.price)}에 사서 · 매도 지정가 ${fmtPrice(limit)} · 안 닿으면 5거래일째 정리 · 손절 없음`;
+    ahead = 14;
+  } else {
+    const stop = e.stopLine * 0.98;
+    levels.push({ price: stop, to: e.price, label: "손절", color: "#ef5350" }, { price: e.stopLine, label: "50일선", color: "#f0b429", dash: true });
+    paths = [{ color: "#4f8ff7", label: "추세 지속 (4번 중 1번꼴 15일+)", points: [[5, e.price + e.atr], [15, e.price + 3 * e.atr]] }, { color: "#ef5350", label: "손절", points: [[2, e.price], [4, stop]] }];
+    subtitle = `${fmtPrice(e.price)}에 사서 · 종가가 50일선 아래면 매도(걸어 둘 손절 ${fmtPrice(stop)}) · 익절 지정가 없음`;
+    ahead = 20;
   }
-  if (result.skipped.length) lines.push(`[자리 없음] ${result.skipped.map((e) => `${e.sym}(${STRATEGIES[e.kind].name})`).join(", ")}`);
+  return signalChartSvg({ title: `🟢 ${e.sym} ${STRATEGIES[e.kind].name} · 일봉`, subtitle, note: "점선은 백테스트 평균으로 그린 예상 경로일 뿐 가격 예측이 아닙니다.", bars, levels, paths, ahead });
+}
+
+/** 알림 본문. prices는 OKX 현재가 { 종목: 가격 }. */
+export function formatReport({ session, result, preset, prices = {}, demo = null, taken = 0, account = null }) {
+  const head = [`📊 ${session} 미국장 마감 · ${preset.name} · 진입당 자산 ${preset.size * 100}%`];
+  for (const x of result.exits) head.push(`🔴 매도 · ${x.sym} ${STRATEGIES[x.kind].name} · ${x.why} · ${pct(x.ret)} (${x.day} 진입)`);
+  if (!result.exits.length && !result.entries.length) head.push("💤 오늘은 새 매수·매도 신호가 없습니다.");
+  const blocks = [head.join("\n")];
+  for (const e of result.entries) {
+    const now = prices[e.sym], gap = now ? ` · OKX 지금 ${fmt(now)} (${pct(now / e.price - 1)})` : "";
+    const lines = [`🟢 매수 · ${e.sym} ${STRATEGIES[e.kind].name}`, `💰 살 때: 지정가 ${fmt(e.price)} (${fmt(e.price * 1.003)}까지)${gap}`, amountLine(account, preset.size, now ?? e.price, e.sym)].filter(Boolean);
+    if (e.kind === "ibs") {
+      const limit = e.target + STRATEGIES.ibs.limitAtr * e.atr;
+      lines.push(
+        `📈 팔 때: 지정가 ${fmt(limit)} (${pct(limit / e.price - 1)}, 오늘 고가+1 ATR) · 사자마자 걸어 두기`,
+        `   ↳ 그 전에 종가가 ${fmt(e.target)}(오늘 고가) 위로 마감하면 매도 알림이 옵니다`,
+        "⌛ 둘 다 아니면: 5거래일째 종가에 정리",
+        "🛑 손절: 없음 (짧게 들고 기간으로 정리)",
+        `🕒 보유: ${STRATEGIES.ibs.typical}`,
+      );
+    } else {
+      lines.push(
+        `🛑 손절: 종가가 50일선(지금 ${fmt(e.stopLine)}) 아래로 마감하면`,
+        `   ↳ 걸어 둘 손절 ${fmt(e.stopLine * 0.98)} (50일선 −2%) · 50일선이 오르면 같이 올리기`,
+        "📈 팔 때: 익절 지정가 없음 · 추세가 이어지는 동안 들고, 위 손절로만 나옵니다",
+        `🕒 보유: ${STRATEGIES.trend.typical}`,
+      );
+    }
+    blocks.push(lines.join("\n"));
+  }
+  const tail = [];
+  if (result.skipped.length) tail.push(`⏸ 자리 없음: ${result.skipped.map((e) => `${e.sym}(${STRATEGIES[e.kind].name})`).join(", ")}`);
   for (const h of result.holding) {
     const rule = h.kind === "ibs" ? `종가 ${h.target === undefined ? "-" : fmt(h.target)} 위면 매도 · ${h.held}/5일` : `50일선 ${h.stopLine == null ? "-" : fmt(h.stopLine)} 아래면 매도`;
-    lines.push(`[보유] ${h.sym} ${STRATEGIES[h.kind].name} ${h.ret === undefined ? "" : pct(h.ret)} · ${rule}`);
+    tail.push(`📦 보유 · ${h.sym} ${STRATEGIES[h.kind].name} ${h.ret === undefined ? "" : pct(h.ret)} · ${rule}`);
   }
-  // 2026년 OKX 호가 재생: 종가 대비 평균 +0.11% 비싸게 체결, 1만 USDT 주문은 27번 중 7번만 전량 체결.
-  if (result.entries.length) lines.push("주문: OKX 최우선 매도호가 +0.05% 이내 지정가(IOC), 남으면 5분 뒤 같은 가격으로 한 번 더. 1만 USDT 이상은 나눠서.");
-  if (!result.exits.length && !result.entries.length) lines.push("오늘은 새 매수·매도 신호가 없습니다.");
-  lines.push(preset.coin ? `주식 자리 ${result.keep.length + result.entries.length}/${preset.max} (코인은 따로)` : `주식 보유 ${result.keep.length + result.entries.length} · 전체 자리 ${result.keep.length + result.entries.length + taken}/${preset.max} (코인 포함)`);
-  if (demo) lines.push(...demo.lines, demo.equity === undefined ? "" : `모의 계좌 자산 ${demo.equity.toFixed(2)} USDT`);
-  return lines.filter(Boolean).join("\n");
+  tail.push(preset.coin ? `🪑 주식 자리 ${result.keep.length + result.entries.length}/${preset.max} (코인은 따로)` : `🪑 주식 보유 ${result.keep.length + result.entries.length} · 전체 자리 ${result.keep.length + result.entries.length + taken}/${preset.max} (코인 포함)`);
+  // 2026년 OKX 호가 재생: 종가 대비 평균 +0.11% 비싸게 체결, 1만 USDT 주문은 27번 중 7번만 전량 체결. 모의 자동 주문 방식이다.
+  if (demo) tail.push(...(result.entries.length ? ["🤖 모의 주문: OKX 최우선 매도호가 +0.05% 이내 지정가(IOC), 남으면 5분 뒤 한 번 더"] : []), ...demo.lines, demo.equity === undefined ? "" : `모의 계좌 자산 ${demo.equity.toFixed(2)} USDT`);
+  blocks.push(tail.filter(Boolean).join("\n"));
+  return blocks.join("\n\n");
 }
 
 // ---------- 데이터 ----------
@@ -132,7 +175,7 @@ export async function loadDaily(sym, now = Date.now()) {
   const regular = result.meta?.currentTradingPeriod?.regular;
   const open = regular && now < regular.end * 1000 + AFTER_CLOSE ? regular.start : Infinity;
   return result.timestamp
-    .map((time, i) => ({ time, high: quote.high[i], low: quote.low[i], close: quote.close[i] }))
+    .map((time, i) => ({ time, open: quote.open?.[i], high: quote.high[i], low: quote.low[i], close: quote.close[i] }))
     .filter((bar) => bar.time < open && [bar.high, bar.low, bar.close].every((v) => typeof v === "number" && v > 0));
 }
 
@@ -193,6 +236,59 @@ export async function demoAccount(credentials) {
   const [balance] = await okx(credentials, "GET", "/api/v5/account/balance");
   const [config] = await okx(credentials, "GET", "/api/v5/account/config");
   return { equity: Number(balance?.totalEq ?? 0), posMode: config?.posMode ?? "net_mode" };
+}
+
+// ---------- OKX 실계좌 읽기 전용 ----------
+// 알림에 정확한 주문 금액을 적으려고 실계좌 잔고·포지션만 읽는다. GET만 하고 아래 세 주소 말고는 부르지 않는다
+// (주문·이체 주소는 이 함수로 닿지 않는다). 키도 저장할 때 권한이 '읽기'뿐인지 확인한다.
+const READ_PATHS = new Set(["/api/v5/account/config", "/api/v5/account/balance?ccy=USDT", "/api/v5/account/positions"]);
+export async function okxReadGet(credentials, path) {
+  if (!READ_PATHS.has(path)) throw new Error("읽기 전용 주소가 아닙니다");
+  const timestamp = new Date().toISOString();
+  const upstream = await fetch(OKX + path, {
+    headers: {
+      "OK-ACCESS-KEY": credentials.key,
+      "OK-ACCESS-SIGN": okxSign(credentials.secret, timestamp, "GET", path),
+      "OK-ACCESS-TIMESTAMP": timestamp,
+      "OK-ACCESS-PASSPHRASE": credentials.passphrase,
+    },
+    signal: AbortSignal.timeout(10_000),
+  });
+  const reply = await upstream.json().catch(() => ({}));
+  if (reply.code !== "0") throw new Error(reply.msg || `HTTP ${upstream.status}`);
+  return reply.data ?? [];
+}
+
+/** 키 권한 확인. 정확히 read_only가 아니면 거절한다. */
+export async function checkReadKey(credentials) {
+  const [config] = await okxReadGet(credentials, "/api/v5/account/config");
+  if (config?.perm !== "read_only") throw new Error(`이 키의 권한이 '${config?.perm ?? "알 수 없음"}'입니다. OKX에서 권한을 '읽기'만 체크한 키를 새로 만들어 넣으세요 (거래·출금 권한이 있는 키는 저장하지 않습니다)`);
+  return { perm: config.perm, ipBound: Boolean(config.ip), uidTail: String(config.uid ?? "").slice(-4) };
+}
+
+let accountCache = { key: null, at: 0, value: null };
+/** 실계좌 USDT 자산·주문 가능 금액과 열린 포지션. 1분 동안은 다시 묻지 않는다. */
+export async function readAccount(credentials, now = Date.now()) {
+  if (accountCache.key === credentials.key && now - accountCache.at < 60_000) return accountCache.value;
+  const [[balance], positions] = await Promise.all([okxReadGet(credentials, "/api/v5/account/balance?ccy=USDT"), okxReadGet(credentials, "/api/v5/account/positions")]);
+  const usdt = balance?.details?.find((d) => d.ccy === "USDT");
+  const value = {
+    equity: Number(usdt?.eq ?? 0),
+    available: Number(usdt?.availBal ?? 0),
+    positions: positions.filter((p) => Number(p.pos)).map((p) => ({ instId: p.instId, pos: Number(p.pos), avgPx: Number(p.avgPx), upl: Number(p.upl), lever: Number(p.lever) })),
+  };
+  accountCache = { key: credentials.key, at: now, value };
+  return value;
+}
+
+/** 화면에 돌려줄 연결 상태. 키·시크릿·암호는 넣지 않는다. */
+export async function readAccountStatus(credentials) {
+  if (!credentials?.key) return { connected: false };
+  try {
+    return { connected: true, ...(await checkReadKey(credentials)), ...(await readAccount(credentials)) };
+  } catch (error) {
+    return { connected: true, error: String(error?.message ?? error) };
+  }
 }
 
 const decimals = (step) => (String(step).split(".")[1] ?? "").length;
@@ -335,10 +431,25 @@ async function loadCoins(now) {
 /**
  * settings(): { enabled, preset, demoTrading, okx: {key, secret, passphrase} }
  * loadState()/saveState(state): { lastDay, lastRun, positions, history, lastReport, coin: { lastBar, positions, pending, lastReport } }
- * broadcast(title, body): 텔레그램·디스코드로 보낸다. notifyLocal(title, body): 기기 알림(없어도 됨).
+ * broadcast(title, body, photos): 텔레그램·디스코드로 보낸다. notifyLocal(title, body): 기기 알림(없어도 됨).
+ * renderImage(svg) → PNG Buffer: 매수 신호 차트 사진용(없거나 실패하면 글만 보낸다).
  * 주식(미국장 마감 뒤 하루 한 번)과 코인(4시간봉 마감마다)은 같은 상태 파일을 쓰므로 한 줄로 차례차례 돌린다.
  */
-export function createScreener({ settings, loadState, saveState, broadcast, notifyLocal }) {
+export function createScreener({ settings, loadState, saveState, broadcast, notifyLocal, renderImage }) {
+  /** 매수 신호마다 차트 사진 하나. 그리다 실패한 건 빼고 보낸다. */
+  async function charts(entries, draw) {
+    const photos = [];
+    for (const e of renderImage ? entries : []) {
+      try {
+        photos.push({ caption: `${e.sym} 매수 신호 차트 · 점선은 예상 경로(보장 아님)`, png: await renderImage(draw(e)) });
+      } catch (error) {
+        console.error("차트 그림:", error?.message ?? error);
+      }
+    }
+    return photos;
+  }
+  // 실계좌 읽기 전용 키가 있으면 진입 금액을 적는다. 못 읽으면 금액 없이 예전 알림 그대로.
+  const account = (config) => (config.okxRead?.key ? readAccount(config.okxRead).catch(() => null) : null);
   let queue = Promise.resolve();
   const serial = (work) => {
     const next = queue.then(work, work);
@@ -359,25 +470,24 @@ export function createScreener({ settings, loadState, saveState, broadcast, noti
     // 처음 켰을 때는 지난 마감의 신호로 늦게 사지 않도록 날짜만 적고 다음 마감부터 알린다.
     if (!state.lastDay && !manual) {
       await saveState({ ...state, lastDay: session, lastRun: now, positions: [] });
-      await broadcast("ChartDesk 스크리너", "켜졌습니다. 주식은 다음 미국장 마감 5분 뒤부터, 코인은 다음 4시간봉 마감부터 신호를 보냅니다.");
       return { fresh: true, session, started: true };
     }
     const taken = preset.coin ? 0 : coinSlots(state);
     const [{ series, failed }, prices] = await Promise.all([loadAll(now), okxPrices()]);
     const result = evaluate(series, state.positions ?? [], preset, session, taken);
-    if (!fresh || !state.lastDay) return { fresh: false, session, preview: formatReport({ session, result, preset, prices, taken }), failed };
+    if (!fresh || !state.lastDay) return { fresh: false, session, preview: formatReport({ session, result, preset, prices, taken, account: await account(config) }), failed };
 
     let demo = null;
     if (config.demoTrading && config.okx?.key) {
       demo = await demoExecute(config.okx, { exits: result.exits, entries: result.entries, preset, prices }).catch((error) => ({ lines: [`모의투자 오류: ${error.message}`] }));
     }
-    let report = formatReport({ session, result, preset, prices, demo, taken });
+    let report = formatReport({ session, result, preset, prices, demo, taken, account: await account(config) });
     if (failed.length) report += `\n일봉을 못 받은 종목: ${failed.join(", ")}`;
     const positions = [...result.keep, ...result.entries.map((e) => ({ sym: e.sym, kind: e.kind, day: e.day, lastDay: e.day, entry: e.price, held: 0, ...(e.demo ? { demo: e.demo } : {}) }))];
     const history = [...(state.history ?? []), ...result.exits.map(({ sym, kind, day, lastDay, entry, exit, ret, why }) => ({ sym, kind, day, exitDay: lastDay, entry, exit, ret, why }))].slice(-300);
     await saveState({ ...state, lastDay: session, lastRun: now, positions, history, lastReport: report });
     const title = `ChartDesk 주식선물 신호 · 매수 ${result.entries.length} 매도 ${result.exits.length}`;
-    const sent = await broadcast(title, report);
+    const sent = await broadcast(title, report, await charts(result.entries, (e) => stockChartSvg(e, series[e.sym])));
     if (result.entries.length || result.exits.length) notifyLocal?.(title, [...result.entries.map((e) => `매수 ${e.sym}`), ...result.exits.map((x) => `매도 ${x.sym}`)].join(" · "));
     return { fresh: true, session, report, sent };
   }
@@ -401,7 +511,7 @@ export function createScreener({ settings, loadState, saveState, broadcast, noti
     const shared = !preset.coin, coinPreset = preset.coin ? { ...preset, ...preset.coin } : preset;
     const result = evaluateCoins(series, book, coinPreset.max, shared ? state.positions?.length ?? 0 : 0, coinPreset.pyramid ?? 0);
     const used = () => (shared ? state.positions?.length ?? 0 : 0) + result.keep.length + result.keep.filter((p) => p.added).length + result.waiting.length + result.entries.length;
-    if (!fresh || !book.lastBar) return { fresh: false, lastBar, preview: formatCoinReport(result, used(), preset), failed };
+    if (!fresh || !book.lastBar) return { fresh: false, lastBar, preview: formatCoinReport(result, used(), preset, await account(config)), failed };
 
     let demo = null;
     if (config.demoTrading && config.okx?.key) demo = await demoCoins(config.okx, result, coinPreset).catch((error) => ({ lines: [`모의투자 오류: ${error.message}`] }));
@@ -411,7 +521,7 @@ export function createScreener({ settings, loadState, saveState, broadcast, noti
       positions: [...result.keep, ...opened.filter((p) => p.cancel === undefined)],
       pending: [...result.waiting, ...opened.filter((p) => p.cancel !== undefined)],
     };
-    let report = formatCoinReport(result, used(), preset);
+    let report = formatCoinReport(result, used(), preset, await account(config));
     if (demo) report += `\n${[...demo.lines, demo.equity === undefined ? "" : `모의 계좌 자산 ${demo.equity.toFixed(2)} USDT`].filter(Boolean).join("\n")}`;
     if (failed.length) report += `\n4시간봉을 못 받은 코인: ${failed.join(", ")}`;
     coin.lastReport = report;
@@ -421,7 +531,7 @@ export function createScreener({ settings, loadState, saveState, broadcast, noti
     const happened = result.exits.length + result.fills.length + result.cancels.length + result.entries.length;
     if (!happened) return { fresh: true, lastBar, report };
     const title = `ChartDesk 코인 신호 · 진입 ${result.entries.length} 청산 ${result.exits.length}`;
-    const sent = await broadcast(title, report);
+    const sent = await broadcast(title, report, await charts(result.entries, (e) => coinChartSvg(e, series[e.sym])));
     notifyLocal?.(title, [...result.entries.map((e) => `${e.dir > 0 ? "롱" : "숏"} ${e.sym}`), ...result.exits.map((x) => `청산 ${x.sym}`)].join(" · ") || "체결·취소 소식");
     return { fresh: true, lastBar, report, sent };
   }
@@ -469,10 +579,20 @@ export function createScreener({ settings, loadState, saveState, broadcast, noti
     }
   }
 
+  /** 스크리닝 시작·종료를 텔레그램·디스코드로 알린다. why: "앱 시작", "설정에서 끔" 같은 이유. */
+  async function announce(on, why) {
+    const preset = PRESETS[(await settings()).preset] ?? PRESETS.balanced;
+    const body = on
+      ? `▶ 스크리닝 시작 (${why}) · ${preset.name}\n주식 ${SYMBOLS.length}종목: 미국장 마감 5분 뒤 확인\n코인 ${ICT_COINS.length}종(ㄴ자는 ${COINS.length}종): 4시간봉 마감(한국 01·05·09·13·17·21시)마다 확인, 계획 가격은 1분마다 감시`
+      : `■ 스크리닝 종료 (${why})\n다시 켤 때까지 신호를 보내지 않습니다. 걸어 둔 지정가·손절 주문은 거래소에 그대로 있습니다.`;
+    return broadcast("ChartDesk 스크리너", body);
+  }
+
   function start() {
+    settings().then((config) => config.enabled && announce(true, "앱 시작")).catch(() => {});
     setTimeout(tick, 30_000).unref?.();
     setInterval(tick, 60_000).unref?.();
   }
 
-  return { run, tick, start };
+  return { run, tick, start, announce };
 }

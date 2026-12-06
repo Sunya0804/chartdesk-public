@@ -4490,9 +4490,9 @@
 	}
 
 	// ---------- 주식·코인 스크리너 ----------
-	async function screenerRequest(path, body) {
+	async function screenerRequest(path, body, method = body === undefined ? 'GET' : 'POST') {
 		const response = await fetch(`/api/screener/${ path }`, {
-			method: body === undefined ? 'GET' : 'POST',
+			method,
 			credentials: 'same-origin',
 			...(body === undefined ? {} : { headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body) }),
 		});
@@ -4565,7 +4565,79 @@
 		const keyForm = el('div', { class: 'sync-row screener-keys' }, ...keys, saveKeys);
 		const hint = el('span', { class: 'hint' });
 		const savedKey = el('div', { class: 'sync-row' }, hint, button('키 지우기', () => save({ okx: null })));
+		const readKeys = ['API 키', '시크릿', '암호/Passphrase'].map((label, i) => el('input', {
+			type: i === 0 ? 'text' : 'password', placeholder: label, 'aria-label': `실계좌 ${ label }`, autocomplete: 'off', spellcheck: 'false',
+		}));
+		const readStatus = el('div', { class: 'hint', role: 'status', 'aria-live': 'polite' });
+		const connect = button('연결', () => {
+			const [key, secret, passphrase] = readKeys.map(input => input.value.trim());
+			if (!key || !secret || !passphrase) {
+				readStatus.textContent = '세 칸을 모두 넣으세요';
+				return;
+			}
+			return changeReadAccount('POST', { key, secret, passphrase });
+		});
+		const readForm = el('div', { class: 'sync-row screener-keys' }, ...readKeys, connect);
+		const disconnect = button('연결 끊기', () => {
+			if (confirm('실계좌 읽기 키를 지울까요?')) return changeReadAccount('DELETE');
+		});
+		let readRequest = 0;
 		let state;
+
+		function drawReadAccount(data) {
+			readForm.hidden = data.connected;
+			disconnect.hidden = !data.connected;
+			const line = text => el('p', { class: 'hint', text });
+			if (!data.connected || data.error) {
+				readStatus.replaceChildren(line(data.connected ? `연결됨 · 지금 못 읽음: ${ data.error }` : '연결 안 됨'));
+				return;
+			}
+			const amount = value => Number(value).toLocaleString('en-US', { maximumFractionDigits: 2 });
+			readStatus.replaceChildren(line(`연결됨 · UID …${ data.uidTail } · 총 ${ amount(data.equity) } USDT · 주문 가능 ${ amount(data.available) } USDT`));
+			if (data.ipBound === false) readStatus.append(line('IP 제한 없음 (권장: OKX에서 이 PC 공인 IP 등록)'));
+			for (const p of data.positions ?? []) {
+				readStatus.append(line(`${ p.instId } · ${ p.pos }계약 · 평단 ${ p.avgPx } · 미실현 ${ p.upl } USDT · ${ p.lever }배`));
+			}
+			if (!data.positions?.length) readStatus.append(line('열린 포지션 없음'));
+		}
+
+		async function loadReadAccount() {
+			const id = ++readRequest;
+			if (state.okxRead?.connected === false) return drawReadAccount({ connected: false });
+			readForm.hidden = true;
+			disconnect.hidden = !state.okxRead?.connected;
+			readStatus.textContent = '실계좌 조회 중…';
+			try {
+				const data = await screenerRequest('account');
+				if (id === readRequest) drawReadAccount(data);
+			}
+			catch (error) {
+				if (id === readRequest) {
+					readStatus.textContent = error.message;
+					readForm.hidden = !!state.okxRead?.connected;
+				}
+			}
+		}
+
+		function changeReadAccount(method, body) {
+			return action('', async () => {
+				// 연결 상태를 변경하기 전에 시작한 조회 결과는 무시한다.
+				++readRequest;
+				connect.disabled = true;
+				readStatus.textContent = body ? 'OKX에 권한 확인 중…' : '연결 끊는 중…';
+				try {
+					const data = await screenerRequest('account', body, method);
+					drawReadAccount(data);
+					if (body) readKeys.forEach(input => { input.value = ''; });
+				}
+				catch (error) {
+					readStatus.textContent = error.message;
+				}
+				finally {
+					connect.disabled = false;
+				}
+			});
+		}
 
 		function addModes(presets) {
 			const percent = ratio => Number((ratio * 100).toFixed(2));
@@ -4622,6 +4694,7 @@
 			showState(await screenerRequest('status'));
 			if (!state) return;
 			loadAccount();
+			loadReadAccount();
 		}
 
 		async function action(progress, work) {
@@ -4663,6 +4736,9 @@
 		demo.addEventListener('change', () => save({ demoTrading: demo.checked }));
 		controls.append(field('스크리너 켜기', enabled), el('b', { text: '운용 방식' }), modes,
 			el('b', { text: 'OKX 모의투자 키' }), keyForm, savedKey, field('모의 자동매매', demo), account,
+			el('b', { text: '내 OKX 계좌 연결 (읽기 전용)' }),
+			el('p', { class: 'hint', text: "실계좌 잔고·포지션을 읽어 매수 알림에 넣을 금액(USDT)과 수량을 적습니다. 주문은 하지 않습니다. OKX에서 권한을 '읽기'만 체크한 키를 넣으세요." }),
+			readForm, disconnect, readStatus,
 			el('div', { class: 'sync-row' }, run));
 		box.append(el('p', { class: 'title', text: '주식·코인 스크리너' }),
 			el('p', { class: 'hint', text: '이 PC에서 ChartDesk가 켜져 있으면 실계좌 주문 없이 미국장 마감 5분 뒤와 코인 4시간봉 마감마다 신호를 확인합니다. 봉 마감 사이에도 코인 가격을 1분마다 확인해 예정된 진입가·손절가·익절가·불타기 가격에 닿으면 연결한 텔레그램·디스코드와 윈도우로 알림을 보냅니다.' }),

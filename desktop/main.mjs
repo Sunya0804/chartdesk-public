@@ -5,6 +5,7 @@ import electronUpdater from "electron-updater";
 import { appendFile } from "node:fs/promises";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
+import { svgToPng } from "./svg-to-png.mjs";
 
 const { autoUpdater } = electronUpdater;
 const here = fileURLToPath(new URL(".", import.meta.url));
@@ -20,8 +21,16 @@ let updateStatus = "";
 let tray = null;
 let quitting = false;
 let toldAboutTray = false;
+let announceStop = null;
+let updating = false;
+let sessionEnding = false;
 
 const log = (text) => appendFile(join(app.getPath("userData"), "update.log"), `${new Date().toISOString()} ${text}\n`).catch(() => {});
+
+// 터미널에서 켠 뒤 그 터미널이 닫히면 console 쓰기(업데이트 확인 로그 등)가 EPIPE로 터진다.
+// 그러면 메인 프로세스 오류 창이 뜬 채 서버·스크리너가 모두 멈추므로(2026-12-05), 콘솔 오류는 버리고 나머지 오류는 창 없이 적어 둔다.
+for (const stream of [process.stdout, process.stderr]) stream?.on?.("error", () => {});
+process.on("uncaughtException", (error) => log(`잡히지 않은 오류: ${error?.stack ?? error}`));
 
 function setStatus(text) {
   updateStatus = text;
@@ -65,6 +74,7 @@ function openWindow() {
   // Windows를 끄거나 로그아웃할 때는 트레이로 숨기지 않고 그대로 끈다. 닫기를 막으면 Windows 종료가 멈춘다.
   const endSession = () => {
     quitting = true;
+    sessionEnding = true;
   };
   window.on("query-session-end", endSession);
   window.on("session-end", endSession);
@@ -181,6 +191,7 @@ function watchUpdates() {
     });
     if (response === 0) {
       quitting = true;
+      updating = true;
       autoUpdater.quitAndInstall();
     }
   });
@@ -194,8 +205,15 @@ if (!app.requestSingleInstanceLock()) {
   app.setAppUserModelId("com.sunya0804.chartdesk");
   Menu.setApplicationMenu(null);
   app.on("second-instance", showWindow);
-  app.on("before-quit", () => {
+  app.on("before-quit", (event) => {
     quitting = true;
+    if (!announceStop) return;
+    // 텔레그램에 스크리닝 종료를 알린 뒤 끈다. 네트워크가 막혀도 3초 뒤엔 끈다. 업데이트 설치·Windows 종료 때는 기다리지 않는다.
+    const announce = announceStop;
+    announceStop = null;
+    if (updating || sessionEnding) return;
+    event.preventDefault();
+    Promise.race([announce("앱 종료"), new Promise((done) => setTimeout(done, 3000))]).catch(() => {}).finally(() => app.quit());
   });
   ipcMain.handle("update-status", () => updateStatus);
   ipcMain.handle("check-updates", () => checkForUpdates());
@@ -203,13 +221,15 @@ if (!app.requestSingleInstanceLock()) {
 
   app.whenReady().then(async () => {
     // 서버 모듈은 키 파일 위치를 정한 뒤에 띄운다. 앱 폴더는 읽기 전용이라 사용자 데이터 폴더에 둔다.
-    const { startServer } = await import("../server.mjs");
+    const { startServer, announceScreenerStop } = await import("../server.mjs");
+    announceStop = announceScreenerStop;
     try {
       ({ url: origin } = await startServer({
         port: PORT,
         keyFile: join(app.getPath("userData"), "ai-keys.json"),
         // 주식선물 스크리너 신호를 윈도우 알림으로도 띄운다.
         notifyLocal: (title, body) => Notification.isSupported() && new Notification({ title, body }).show(),
+        renderImage: (svg) => svgToPng(BrowserWindow, svg),
       }));
     } catch (error) {
       dialog.showErrorBox("ChartDesk를 시작하지 못했습니다", `포트 ${PORT}을 쓸 수 없습니다. 다른 프로그램이 쓰고 있는지 확인하세요.\n\n${error?.message ?? error}`);

@@ -22,10 +22,10 @@ const named = (box, label) => find(box, node => node.textContent === label);
 const input = (box, label) => find(box, node => node['aria-label'] === label);
 const toggle = (box, label) => find(box, node => node.tag === 'label' && node.children[0].textContent === label).children[1];
 
-function setup({ platform, native, missing, connected = false } = {}) {
+function setup({ platform, native, missing, connected = false, readAccount = { connected: false }, confirm = () => true } = {}) {
 	const calls = [];
 	const state = {
-		enabled: false, preset: 'balanced', presets: {
+		okxRead: { connected: readAccount.connected }, enabled: false, preset: 'balanced', presets: {
 			balanced: { name: '추천(주식 40·코인 60)', size: 0.1, max: 8, coin: { size: 0.3, max: 8 }, note: '추천 방식의 서버 안내' },
 			basic: { name: '기본', size: 0.25, max: 8, note: '기본 방식의 서버 안내' },
 			aggressive: { name: '공격', size: 0.5, max: 8, note: '공격 방식의 서버 경고' },
@@ -37,8 +37,8 @@ function setup({ platform, native, missing, connected = false } = {}) {
 		history: Array.from({ length: 52 }, (_, i) => ({ sym: `종목${ i }`, kind: 'ibs', exitDay: '2026-12-02', entry: 100, exit: i % 2 ? 105 : 98, ret: i % 2 ? 0.05 : -0.02, why: '청산' })),
 		lastReport: '저장된 주식 보고서',
 	};
-	const app = { calls, state, errors: {}, result: { stocks: { fresh: false, preview: '주식\n미리보기' }, coins: { fresh: false, preview: '코인\n미리보기' } } };
-	const ctx = vm.createContext({ el, window: { chartdeskApp: platform && { platform }, ChartDeskNative: native },
+	const app = { readAccount, calls, state, errors: {}, result: { stocks: { fresh: false, preview: '주식\n미리보기' }, coins: { fresh: false, preview: '코인\n미리보기' } } };
+	const ctx = vm.createContext({ el, confirm, window: { chartdeskApp: platform && { platform }, ChartDeskNative: native },
 		fetch: async (url, options) => {
 			const route = url.replace('/api/screener/', '');
 			const body = options.body && JSON.parse(options.body);
@@ -48,6 +48,7 @@ function setup({ platform, native, missing, connected = false } = {}) {
 			let result = state;
 			switch (route) {
 				case 'status': break;
+				case 'account': result = options.method === 'DELETE' ? { connected: false } : await app.readAccount; break;
 				case 'demo': result = { equity: 12345.67, posMode: 'net_mode' }; break;
 				case 'config':
 					if ('okx' in body) {
@@ -178,4 +179,95 @@ test('안드로이드에서는 요청 없이 숨기고 status 404에서도 섹�
 		assert.equal(box.hidden, true);
 		assert.deepEqual(calls.map(c => c.route), options.missing ? ['status'] : []);
 	}
+});
+
+const readFields = box => ['API 키', '시크릿', '암호/Passphrase'].map(label => input(box, `실계좌 ${ label }`));
+const balance = { connected: true, uidTail: '7766', equity: 1000, available: 987.654, ipBound: false, positions: [] };
+
+test('실계좌 미연결 카드는 입력 세 칸을 표시하고 빈 값과 권한 오류를 안내한다', async () => {
+	const { box, calls, errors } = setup();
+	await tick();
+	named(box, '내 OKX 계좌 연결 (읽기 전용)');
+	named(box, '연결 안 됨');
+	const fields = readFields(box);
+	const connect = named(box, '연결');
+	const form = find(box, n => n.children?.includes(connect));
+	assert.equal(form.hidden, false);
+	assert.ok(fields.every(n => form.children.includes(n) && n.autocomplete === 'off'));
+	assert.deepEqual(fields.map(n => n.type), ['text', 'password', 'password']);
+	assert.equal(named(box, '연결 끊기').hidden, true);
+	await connect.emit('click');
+	named(box, '세 칸을 모두 넣으세요');
+	assert.equal(calls.filter(c => c.route === 'account').length, 0);
+	const values = [' key ', ' secret ', ' passphrase '];
+	fields.forEach((n, i) => { n.value = values[i]; });
+	errors.account = 'OKX 키 확인 실패: 이 키의 권한이 읽기 전용이어야 합니다.';
+	const pending = connect.emit('click');
+	named(box, 'OKX에 권한 확인 중…');
+	assert.equal(connect.disabled, true);
+	await pending;
+	const call = calls.at(-1);
+	assert.equal(call.route, 'account');
+	assert.equal(call.options.method, 'POST');
+	assert.deepEqual(call.body, { key: 'key', secret: 'secret', passphrase: 'passphrase' });
+	named(box, errors.account);
+	assert.equal(connect.disabled, false);
+	assert.deepEqual(fields.map(n => n.value), values);
+});
+
+test('실계좌 연결 후 잔고를 표시하고 입력값을 지우며 확인하면 연결을 끊는다', async () => {
+	let approved = false;
+	const app = setup({ confirm: prompt => {
+		assert.equal(prompt, '실계좌 읽기 키를 지울까요?');
+		return approved;
+	} });
+	await tick();
+	app.readAccount = balance;
+	const fields = readFields(app.box);
+	fields.forEach(n => { n.value = 'test'; });
+	await named(app.box, '연결').emit('click');
+	named(app.box, '연결됨 · UID …7766 · 총 1,000 USDT · 주문 가능 987.65 USDT');
+	named(app.box, 'IP 제한 없음 (권장: OKX에서 이 PC 공인 IP 등록)');
+	named(app.box, '열린 포지션 없음');
+	assert.ok(fields.every(n => n.value === ''));
+	assert.equal(find(app.box, n => n.children?.includes(fields[0])).hidden, true);
+	const disconnect = named(app.box, '연결 끊기');
+	assert.equal(disconnect.hidden, false);
+	await disconnect.emit('click');
+	assert.equal(app.calls.at(-1).options.method, 'POST');
+	approved = true;
+	await disconnect.emit('click');
+	assert.equal(app.calls.at(-1).route, 'account');
+	assert.equal(app.calls.at(-1).options.method, 'DELETE');
+	assert.equal(app.calls.at(-1).options.body, undefined);
+	named(app.box, '연결 안 됨');
+	assert.equal(disconnect.hidden, true);
+});
+
+test('설정을 열면 실계좌 포지션 또는 조회 오류를 표시한다', async () => {
+	const positions = [{ instId: 'BTC-USDT-SWAP', pos: '2', avgPx: '95000', upl: '8', lever: '3' }];
+	for (const [readAccount, line] of [
+		[{ ...balance, positions }, 'BTC-USDT-SWAP · 2계약 · 평단 95000 · 미실현 8 USDT · 3배'],
+		[{ connected: true, error: '조회 실패' }, '연결됨 · 지금 못 읽음: 조회 실패'],
+	]) {
+		const { box, calls } = setup({ readAccount });
+		await tick();
+		assert.equal(calls.at(-1).options.method, 'GET');
+		assert.equal(calls.at(-1).route, 'account');
+		named(box, line);
+		assert.equal(named(box, '연결 끊기').hidden, false);
+	}
+});
+
+test('연결을 끊은 뒤에 도착한 계좌 조회 결과는 표시하지 않는다', async () => {
+	const app = setup({ readAccount: balance });
+	let finish;
+	app.readAccount = new Promise(resolve => { finish = resolve; });
+	await tick();
+	await named(app.box, '연결 끊기').emit('click');
+	finish(balance);
+	await tick();
+	named(app.box, '연결 안 됨');
+	assert.equal(named(app.box, '연결 끊기').hidden, true);
+	assert.equal(all(app.box, n => n.textContent.includes('UID …7766')).length, 0);
 });

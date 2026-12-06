@@ -7,7 +7,7 @@ import { mkdir, readFile, rm, writeFile } from "node:fs/promises";
 import { homedir, tmpdir } from "node:os";
 import { delimiter, dirname, extname, join, normalize, resolve, sep } from "node:path";
 import { fileURLToPath } from "node:url";
-import { createScreener, demoAccount, PRESETS, SECTORS, STRATEGIES } from "./screener.mjs";
+import { checkReadKey, createScreener, demoAccount, PRESETS, readAccountStatus, SECTORS, STRATEGIES } from "./screener.mjs";
 
 const home = fileURLToPath(new URL(".", import.meta.url));
 const root = join(home, "public");
@@ -612,9 +612,27 @@ async function deliver(channel, notify, text) {
   if (!upstream.ok) throw new Error(await upstreamError(upstream));
 }
 
-/** 설정된 곳마다 보내고 결과를 { telegram: 'ok' | 'off' | 오류 문장, discord: … }로 돌려준다. */
-async function broadcast(notify, title, body) {
-  const text = `${title ? `${title}\n` : ""}${body}`.slice(0, 1500);
+/** 사진 한 장(PNG)을 설명과 함께 보낸다. */
+async function deliverPhoto(channel, notify, { png, caption }) {
+  const form = new FormData(), file = new Blob([png], { type: "image/png" });
+  if (channel === "telegram") {
+    form.append("chat_id", notify.telegram.chatId);
+    form.append("caption", caption.slice(0, 1000));
+    form.append("photo", file, "chart.png");
+    const upstream = await fetch(`${TELEGRAM_BASE}/bot${notify.telegram.token}/sendPhoto`, { method: "POST", body: form, signal: AbortSignal.timeout(20_000) });
+    const body = await upstream.json().catch(() => ({}));
+    if (!upstream.ok || body.ok === false) throw new Error(body.description ?? `HTTP ${upstream.status}`);
+    return;
+  }
+  form.append("payload_json", JSON.stringify({ content: caption.slice(0, 1900), username: "ChartDesk", allowed_mentions: { parse: [] } }));
+  form.append("files[0]", file, "chart.png");
+  const upstream = await fetch(notify.discord.webhook, { method: "POST", body: form, signal: AbortSignal.timeout(20_000) });
+  if (!upstream.ok) throw new Error(await upstreamError(upstream));
+}
+
+/** 설정된 곳마다 보내고 결과를 { telegram: 'ok' | 'off' | 오류 문장, discord: … }로 돌려준다. photos: [{ png, caption }]는 글 뒤에 사진으로. */
+async function broadcast(notify, title, body, photos = []) {
+  const full = `${title ? `${title}\n` : ""}${body}`;
   const status = notifyStatus(notify);
   const result = {};
   await Promise.all(["telegram", "discord"].map(async (channel) => {
@@ -623,7 +641,10 @@ async function broadcast(notify, title, body) {
       return;
     }
     try {
-      await deliver(channel, notify, text);
+      // 매수 건마다 여러 줄이라 길어진다. 텔레그램은 4096자, 디스코드는 2000자까지 받는다.
+      await deliver(channel, notify, full.slice(0, channel === "telegram" ? 4000 : 1900));
+      // 사진이 안 가도 글은 이미 갔으니 성공으로 두고 이유만 덧붙인다.
+      for (const photo of photos) await deliverPhoto(channel, notify, photo).catch((error) => console.error("사진 전송:", error?.message ?? error));
       result[channel] = "ok";
     } catch (error) {
       result[channel] = String(error?.message ?? error);
@@ -755,12 +776,15 @@ async function loadScreenerState() {
   }
 }
 let notifyLocal = null;
+let renderImage = null;
 const screener = createScreener({
   settings: async () => screenerOf(await readKeys()),
   loadState: loadScreenerState,
   saveState: (state) => writeFile(stateFile(), JSON.stringify(state, null, 2)),
-  broadcast: async (title, body) => broadcast(notifyOf(await readKeys()), title, body),
+  broadcast: async (title, body, photos) => broadcast(notifyOf(await readKeys()), title, body, photos),
   notifyLocal: (title, body) => notifyLocal?.(title, body),
+  // 데스크톱 앱에서만 SVG를 PNG로 바꿀 수 있다. 브라우저용 node 실행에서는 사진 없이 글만 보낸다.
+  renderImage: (svg) => (renderImage ? renderImage(svg) : Promise.reject(new Error("그림 변환기가 없습니다"))),
 });
 
 async function screenerStatus(config) {
@@ -773,6 +797,7 @@ async function screenerStatus(config) {
     sectors: SECTORS,
     demoTrading: Boolean(config.demoTrading),
     okx: { connected: Boolean(config.okx?.key && config.okx?.secret && config.okx?.passphrase), hint: hint(config.okx?.key) },
+    okxRead: { connected: Boolean(config.okxRead?.key) },
     lastDay: state.lastDay ?? null,
     lastRun: state.lastRun ?? null,
     positions: state.positions ?? [],
@@ -800,6 +825,7 @@ async function handleScreener(req, res, url) {
   // 보내지 않은 칸은 그대로 둔다. okx: null이면 모의투자 키를 지운다.
   if (route === "POST /api/screener/config") {
     const body = await readBody(req, 10_000);
+    const wasEnabled = Boolean(config.enabled);
     if (typeof body.enabled === "boolean") config.enabled = body.enabled;
     if (typeof body.preset === "string") {
       if (!PRESETS[body.preset]) {
@@ -830,6 +856,7 @@ async function handleScreener(req, res, url) {
     if (config.demoTrading && !config.okx) config.demoTrading = false;
     keys.screener = config;
     await writeFile(keyFile, JSON.stringify(keys, null, 2), { mode: 0o600 });
+    if (Boolean(config.enabled) !== wasEnabled) screener.announce(Boolean(config.enabled), config.enabled ? "설정에서 켬" : "설정에서 끔").catch(() => {});
     sendJson(res, 200, await screenerStatus(config));
     return;
   }
@@ -846,6 +873,38 @@ async function handleScreener(req, res, url) {
       return;
     }
     sendJson(res, 200, await demoAccount(config.okx));
+    return;
+  }
+
+  // 실계좌 읽기 전용 키: 알림에 진입 금액을 적는 데만 쓴다. 권한이 정확히 read_only가 아니면 저장하지 않고, 키는 돌려주지 않는다.
+  if (route === "GET /api/screener/account") {
+    sendJson(res, 200, await readAccountStatus(config.okxRead));
+    return;
+  }
+  if (route === "POST /api/screener/account") {
+    const body = await readBody(req, 10_000);
+    const creds = Object.fromEntries(["key", "secret", "passphrase"].map((name) => [name, typeof body[name] === "string" ? body[name].trim() : ""]));
+    if (!creds.key || !creds.secret || !creds.passphrase || Object.values(creds).some((v) => v.length > 200)) {
+      sendJson(res, 400, { error: "API 키, 시크릿, 암호를 모두 넣으세요" });
+      return;
+    }
+    try {
+      await checkReadKey(creds);
+    } catch (error) {
+      sendJson(res, 400, { error: `OKX 키 확인 실패: ${error.message}` });
+      return;
+    }
+    config.okxRead = creds;
+    keys.screener = config;
+    await writeFile(keyFile, JSON.stringify(keys, null, 2), { mode: 0o600 });
+    sendJson(res, 200, await readAccountStatus(creds));
+    return;
+  }
+  if (route === "DELETE /api/screener/account") {
+    delete config.okxRead;
+    keys.screener = config;
+    await writeFile(keyFile, JSON.stringify(keys, null, 2), { mode: 0o600 });
+    sendJson(res, 200, { connected: false });
     return;
   }
 
@@ -946,6 +1005,7 @@ export function startServer(options = {}) {
   port = options.port ?? 5173;
   keyFile = options.keyFile ?? keyFile;
   notifyLocal = options.notifyLocal ?? null;
+  renderImage = options.renderImage ?? null;
   return new Promise((done, fail) => {
     server.once("error", fail);
     server.listen(port, "127.0.0.1", () => {
@@ -955,6 +1015,11 @@ export function startServer(options = {}) {
       done({ port, url: `http://127.0.0.1:${port}/` });
     });
   });
+}
+
+/** 앱을 끌 때 스크리닝이 켜져 있었으면 종료를 알린다. */
+export async function announceScreenerStop(why) {
+  if (screenerOf(await readKeys()).enabled) await screener.announce(false, why);
 }
 
 // node server.mjs로 직접 실행했을 때.
