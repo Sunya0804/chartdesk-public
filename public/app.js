@@ -803,6 +803,17 @@
 
 	const field = (label, ...controls) => el('label', { class: 'field' }, el('span', { text: label }), ...controls);
 
+	const credentialField = (label, input) => el('label', { class: 'credential-field' }, el('span', { text: label }), input);
+
+	function serviceHeading(title, badge) {
+		return el('h3', { class: 'service-heading' }, el('span', { text: title }), badge);
+	}
+
+	function showConnection(badge, connected) {
+		badge.className = connected ? 'connection-state connected' : 'connection-state';
+		badge.textContent = connected ? '연결됨' : '미연결';
+	}
+
 	function listen(input, read, onChange) {
 		input.addEventListener('input', () => onChange(read(), false));
 		input.addEventListener('change', () => onChange(read(), true));
@@ -4557,15 +4568,18 @@
 		const demo = el('input', { type: 'checkbox' });
 		const modes = el('div', { class: 'screener-modes', role: 'group', 'aria-label': '운용 방식' });
 		const radios = [];
-		const keys = ['API 키', '시크릿', '암호'].map(label => el('input', {
+		const demoBadge = el('span', {});
+		const readBadge = el('span', {});
+		const keyLabels = ['API 키', '시크릿', '암호 (Passphrase)'];
+		const keys = keyLabels.map(label => el('input', {
 			type: 'password', placeholder: label, 'aria-label': `OKX ${ label }`, autocomplete: 'off', spellcheck: 'false',
 		}));
-		const button = (text, onclick) => el('button', { class: 'text-btn', text, onclick });
-		const saveKeys = button('키 저장', () => save({ okx: { key: keys[0].value.trim(), secret: keys[1].value.trim(), passphrase: keys[2].value.trim() } }));
-		const keyForm = el('div', { class: 'sync-row screener-keys' }, ...keys, saveKeys);
+		const button = (text, onclick, className = 'text-btn') => el('button', { class: className, text, onclick });
+		const saveKeys = button('연결', () => save({ okx: { key: keys[0].value.trim(), secret: keys[1].value.trim(), passphrase: keys[2].value.trim() } }));
+		const keyForm = el('div', { class: 'sync-row screener-keys' }, ...keys.map((input, i) => credentialField(keyLabels[i], input)), saveKeys);
 		const hint = el('span', { class: 'hint' });
-		const savedKey = el('div', { class: 'sync-row' }, hint, button('키 지우기', () => save({ okx: null })));
-		const readKeys = ['API 키', '시크릿', '암호/Passphrase'].map((label, i) => el('input', {
+		const savedKey = el('div', { class: 'sync-row' }, hint, button('연결 끊기', () => save({ okx: null }), 'clear-btn'));
+		const readKeys = keyLabels.map((label, i) => el('input', {
 			type: i === 0 ? 'text' : 'password', placeholder: label, 'aria-label': `실계좌 ${ label }`, autocomplete: 'off', spellcheck: 'false',
 		}));
 		const readStatus = el('div', { class: 'hint', role: 'status', 'aria-live': 'polite' });
@@ -4577,23 +4591,25 @@
 			}
 			return changeReadAccount('POST', { key, secret, passphrase });
 		});
-		const readForm = el('div', { class: 'sync-row screener-keys' }, ...readKeys, connect);
+		const readForm = el('div', { class: 'sync-row screener-keys' }, ...readKeys.map((input, i) => credentialField(keyLabels[i], input)), connect);
 		const disconnect = button('연결 끊기', () => {
 			if (confirm('실계좌 읽기 키를 지울까요?')) return changeReadAccount('DELETE');
-		});
+		}, 'clear-btn');
 		let readRequest = 0;
 		let state;
 
 		function drawReadAccount(data) {
+			showConnection(readBadge, data.connected);
 			readForm.hidden = data.connected;
 			disconnect.hidden = !data.connected;
 			const line = text => el('p', { class: 'hint', text });
 			if (!data.connected || data.error) {
-				readStatus.replaceChildren(line(data.connected ? `연결됨 · 지금 못 읽음: ${ data.error }` : '연결 안 됨'));
+				readStatus.replaceChildren();
+				if (data.connected) readStatus.append(line(`지금 못 읽음: ${ data.error }`));
 				return;
 			}
 			const amount = value => Number(value).toLocaleString('en-US', { maximumFractionDigits: 2 });
-			readStatus.replaceChildren(line(`연결됨 · UID …${ data.uidTail } · 총 ${ amount(data.equity) } USDT · 주문 가능 ${ amount(data.available) } USDT`));
+			readStatus.replaceChildren(line(`UID …${ data.uidTail } · 총 ${ amount(data.equity) } USDT · 주문 가능 ${ amount(data.available) } USDT`));
 			if (data.ipBound === false) readStatus.append(line('IP 제한 없음 (권장: OKX에서 이 PC 공인 IP 등록)'));
 			for (const p of data.positions ?? []) {
 				readStatus.append(line(`${ p.instId } · ${ p.pos }계약 · 평단 ${ p.avgPx } · 미실현 ${ p.upl } USDT · ${ p.lever }배`));
@@ -4603,6 +4619,7 @@
 
 		async function loadReadAccount() {
 			const id = ++readRequest;
+			showConnection(readBadge, state.okxRead?.connected);
 			if (state.okxRead?.connected === false) return drawReadAccount({ connected: false });
 			readForm.hidden = true;
 			disconnect.hidden = !state.okxRead?.connected;
@@ -4650,9 +4667,16 @@
 				const radio = el('input', { type: 'radio', name: 'screener-preset', value: id });
 				radio.addEventListener('change', () => save({ preset: id }));
 				radios.push(radio);
-				modes.append(el('label', {}, radio, el('span', {}, el('b', { text: preset.name }),
-					el('small', { text: `${ slots } · 최대 노출 ${ percent(exposure) }%` }),
-					...(preset.note ? [el('small', { class: id === 'aggressive' ? 'down' : '', text: preset.note })] : []))));
+				const summary = coin ? `주식 ${ percent(size) }% · 코인 ${ percent(coin.size) }%` : `진입 ${ percent(size) }%`;
+				const annual = preset.note?.match(/연\s+[−-]?\d+(?:\.\d+)?%/)?.[0];
+				const drawdown = preset.note?.match(/최대 낙폭\s+[−-]\d+(?:\.\d+)?%/)?.[0];
+				const warning = id === 'aggressive' ? ' · 권하지 않음' : '';
+				modes.append(el('div', { class: 'preset-card' },
+					el('label', {}, radio, el('span', {}, el('b', { text: preset.name }),
+						el('small', { class: warning ? 'down' : '', text: [summary, annual, drawdown].filter(Boolean).join(' · ') + warning }))),
+					el('details', {}, el('summary', { text: '자세히' }),
+						el('small', { text: `${ slots } · 최대 노출 ${ percent(exposure) }%` }),
+						...(preset.note ? [el('small', { text: preset.note })] : []))));
 			}
 		}
 
@@ -4661,7 +4685,8 @@
 			radios.forEach(radio => { radio.checked = radio.value === state.preset; });
 			demo.checked = state.okx.connected && state.demoTrading;
 			demo.disabled = !state.okx.connected;
-			hint.textContent = `연결됨 ${ state.okx.hint }`;
+			showConnection(demoBadge, state.okx.connected);
+			hint.textContent = state.okx.hint;
 			savedKey.hidden = !state.okx.connected;
 			keyForm.hidden = state.okx.connected;
 		}
@@ -4735,14 +4760,16 @@
 		enabled.addEventListener('change', () => save({ enabled: enabled.checked }));
 		demo.addEventListener('change', () => save({ demoTrading: demo.checked }));
 		controls.append(field('스크리너 켜기', enabled), el('b', { text: '운용 방식' }), modes,
-			el('b', { text: 'OKX 모의투자 키' }), keyForm, savedKey, field('모의 자동매매', demo), account,
-			el('b', { text: '내 OKX 계좌 연결 (읽기 전용)' }),
-			el('p', { class: 'hint', text: "실계좌 잔고·포지션을 읽어 매수 알림에 넣을 금액(USDT)과 수량을 적습니다. 주문은 하지 않습니다. OKX에서 권한을 '읽기'만 체크한 키를 넣으세요." }),
-			readForm, disconnect, readStatus,
+			el('b', { text: 'OKX' }),
+			el('section', { class: 'okx-card' }, serviceHeading('모의투자 키 (자동매매 연습용)', demoBadge),
+				keyForm, savedKey, field('모의 자동매매', demo), account,
+				el('p', { class: 'hint', text: '코인은 ICT 롱(20종)과 ㄴ자(8종)만 자동매매하고, 과매도·꼬리·ICT 숏은 참고 알림만 보냅니다.' })),
+			el('section', { class: 'okx-card' }, serviceHeading('실계좌 · 읽기 전용 (알림에 금액 표시용)', readBadge),
+				el('p', { class: 'hint', text: '읽기 권한만 있는 키를 연결하면 잔고·포지션을 조회해 매수 알림에 금액(USDT)과 수량을 표시합니다.' }),
+				readForm, readStatus, el('div', { class: 'sync-row' }, disconnect)),
 			el('div', { class: 'sync-row' }, run));
 		box.append(el('p', { class: 'title', text: '주식·코인 스크리너' }),
-			el('p', { class: 'hint', text: '이 PC에서 ChartDesk가 켜져 있으면 실계좌 주문 없이 미국장 마감 5분 뒤와 코인 4시간봉 마감마다 신호를 확인합니다. 봉 마감 사이에도 코인 가격을 1분마다 확인해 예정된 진입가·손절가·익절가·불타기 가격에 닿으면 연결한 텔레그램·디스코드와 윈도우로 알림을 보냅니다.' }),
-			el('p', { class: 'hint', text: '코인은 ICT 롱(20종)과 ㄴ자(8종)만 자동매매하고, 과매도·꼬리·ICT 숏은 참고 알림만 보냅니다.' }),
+			el('p', { class: 'hint', text: '이 PC에서 ChartDesk가 켜져 있는 동안 미국장 마감 5분 뒤와 코인 4시간봉 마감마다 신호를 확인하고, 1분마다 코인 가격을 감시해 텔레그램·디스코드·윈도우로 알립니다. 실계좌 주문은 하지 않습니다.' }),
 			controls, message, results, book);
 		Promise.resolve(screenerPending).catch(() => {}).then(loadStatus).catch(error => {
 			box.hidden = false;
@@ -4794,7 +4821,8 @@
 
 	function notifySection() {
 		const status = el('p', { class: 'hint', role: 'status', 'aria-live': 'polite' });
-		const connected = el('p', { class: 'hint' });
+		const telegramBadge = el('span', {});
+		const discordBadge = el('span', {});
 		const chatName = el('p', { class: 'hint' });
 		const token = el('input', { type: 'password', placeholder: '봇 토큰', 'aria-label': '텔레그램 봇 토큰', autocomplete: 'off', spellcheck: 'false' });
 		const chat = el('input', { type: 'text', placeholder: '채팅 ID', 'aria-label': '텔레그램 채팅 ID', autocomplete: 'off', spellcheck: 'false' });
@@ -4817,12 +4845,13 @@
 			webhook.placeholder = notifyStatus?.discord?.hint ? `저장됨 ${ notifyStatus.discord.hint }` : '웹후크 주소';
 			if (!chatEdited) chat.value = notifyStatus?.telegram?.chatId ?? '';
 			chatName.textContent = notifyStatus?.telegram?.chatName ? `찾은 대화: ${ notifyStatus.telegram.chatName }` : '';
-			connected.textContent = `텔레그램: ${ notifyStatus?.telegram?.connected ? '연결됨' : '미연결' } · 디스코드: ${ notifyStatus?.discord?.connected ? '연결됨' : '미연결' }`;
+			showConnection(telegramBadge, notifyStatus?.telegram?.connected);
+			showConnection(discordBadge, notifyStatus?.discord?.connected);
 		};
 		const controls = [token, chat, webhook];
 		let busy = false;
-		const action = (text, path, body, after) => {
-			const button = el('button', { class: 'text-btn', text });
+		const action = (text, path, body, after, className = 'text-btn') => {
+			const button = el('button', { class: className, text });
 			controls.push(button);
 			button.addEventListener('click', async () => {
 				if (busy) return;
@@ -4851,25 +4880,25 @@
 			});
 			return button;
 		};
-		const tokenSave = action('토큰 저장', 'config', () => ({ telegram: token.value.trim() ? { token: token.value.trim() } : {} }), () => { token.value = ''; });
-		const tokenClear = action('토큰 지우기', 'config', () => ({ telegram: { token: '' } }), () => { token.value = ''; });
-		const chatSave = action('채팅 ID 저장', 'config', () => ({ telegram: { chatId: chat.value.trim() } }), () => { chatEdited = false; });
+		const tokenSave = action('저장', 'config', () => ({ telegram: token.value.trim() ? { token: token.value.trim() } : {} }), () => { token.value = ''; });
+		const tokenClear = action('지우기', 'config', () => ({ telegram: { token: '' } }), () => { token.value = ''; }, 'clear-btn');
+		const chatSave = action('저장', 'config', () => ({ telegram: { chatId: chat.value.trim() } }), () => { chatEdited = false; });
 		const find = action('채팅 찾기', 'telegram/find-chat', () => ({}), () => { chatEdited = false; });
-		const webhookSave = action('웹후크 저장', 'config', () => ({ discord: webhook.value.trim() ? { webhook: webhook.value.trim() } : {} }), () => { webhook.value = ''; });
-		const webhookClear = action('웹후크 지우기', 'config', () => ({ discord: { webhook: '' } }), () => { webhook.value = ''; });
+		const webhookSave = action('저장', 'config', () => ({ discord: webhook.value.trim() ? { webhook: webhook.value.trim() } : {} }), () => { webhook.value = ''; });
+		const webhookClear = action('지우기', 'config', () => ({ discord: { webhook: '' } }), () => { webhook.value = ''; }, 'clear-btn');
 		const test = action('테스트 보내기', 'test', () => ({}));
 		const box = el('div', { class: 'sync notify' },
 			el('p', { class: 'title', text: '메시지 알림' }),
 			el('label', { class: 'field' }, el('span', { text: '이 기기에서 메시지 보내기' }), enabled),
-			el('p', { class: 'hint', text: 'PC와 휴대폰에 같은 알림이 있으면 메시지가 두 번 갑니다. 보낼 기기에서만 켜세요.' }),
-			el('b', { text: '텔레그램' }),
+			el('p', { class: 'hint', text: '알림이 두 번 가지 않도록 보낼 기기에서만 켜세요.' }),
+			serviceHeading('텔레그램', telegramBadge),
 			el('p', { class: 'hint', text: "텔레그램 @BotFather로 봇을 만들어 토큰을 넣고, 그 봇에게 아무 메시지나 보낸 뒤 '채팅 찾기'를 누르세요." }),
-			el('div', { class: 'sync-row' }, token, tokenSave, tokenClear),
-			el('div', { class: 'sync-row' }, chat, chatSave, find), chatName,
-			el('b', { text: '디스코드' }),
+			el('div', { class: 'sync-row' }, credentialField('봇 토큰', token), tokenSave, tokenClear),
+			el('div', { class: 'sync-row' }, credentialField('채팅 ID', chat), chatSave, find), chatName,
+			serviceHeading('디스코드', discordBadge),
 			el('p', { class: 'hint', text: '디스코드 채널 설정 → 연동 → 웹후크에서 주소를 복사해 넣으세요.' }),
-			el('div', { class: 'sync-row' }, webhook, webhookSave, webhookClear),
-			connected, el('div', { class: 'sync-row' }, test), status);
+			el('div', { class: 'sync-row' }, credentialField('웹후크 주소', webhook), webhookSave, webhookClear),
+			el('div', { class: 'sync-row' }, test), status);
 		refresh();
 		notifyReady.then(() => {
 			refresh();
@@ -5148,7 +5177,9 @@
 	/** 설정 창의 'GitHub 동기화' 부분 */
 	function syncSection() {
 		const status = el('p', { class: 'hint' });
-		const box = el('div', { class: 'sync' }, el('p', { class: 'title', text: 'GitHub 동기화' }));
+		const badge = el('span', {});
+		showConnection(badge, !!sync);
+		const box = el('div', { class: 'sync' }, serviceHeading('GitHub 동기화', badge));
 		if (!sync) {
 			const input = el('input', { type: 'password', placeholder: 'GitHub 토큰 (ghp_…)', autocomplete: 'off', spellcheck: 'false' });
 			const connect = el('button', { class: 'primary', text: '연결' });
@@ -5180,7 +5211,7 @@
 			box.append(
 				el('p', { class: 'hint', text: 'PC와 휴대폰에 같은 GitHub 토큰을 넣으면 설정을 비공개 Gist 하나로 맞춥니다. 토큰에는 gist 권한만 주면 되고, 토큰은 이 기기에만 저장됩니다.' }),
 				el('a', { class: 'hint sync-link', href: SYNC_TOKEN_URL, target: '_blank', rel: 'noopener', text: '토큰 만들기 (GitHub) ↗' }),
-				el('div', { class: 'sync-row' }, input, connect),
+				el('div', { class: 'sync-row' }, credentialField('GitHub 토큰', input), connect),
 				status,
 			);
 			return box;
@@ -5209,7 +5240,7 @@
 				buttons.forEach(item => item.disabled = false);
 			});
 		}
-		const disconnect = el('button', { class: 'text-btn', text: '연결 해제', onclick: () => {
+		const disconnect = el('button', { class: 'clear-btn', text: '연결 끊기', onclick: () => {
 			sync = null;
 			saveSync();
 			clearTimeout(autoSyncTimer);
@@ -5226,20 +5257,42 @@
 		return box;
 	}
 
-	$('settings-btn').append(icon('gear'));
-	$('settings-btn').addEventListener('click', () => {
+	// ---------- 설정·신호 창 ----------
+	function openAppDialog(id, title, ...content) {
+		closePopover();
+		const close = el('button', { class: 'icon-btn', 'aria-label': '닫기', text: '×', onclick: () => dialog.close() });
+		const dialog = el('dialog', { id, class: 'app-dialog', 'aria-labelledby': id + '-title' },
+			el('div', { class: 'lab-head' }, el('b', { id: id + '-title', text: title }), el('span', { class: 'spacer' }), close),
+			...content);
+		// 동기화 충돌 알림의 선택 버튼도 모달 안에서 누를 수 있게 한다.
+		const toasts = $('toasts');
+		dialog.append(toasts);
+		dialog.addEventListener('close', () => {
+			if (toasts.parentNode === dialog) document.body.append(toasts);
+			dialog.remove();
+		});
+		dialog.addEventListener('click', event => {
+			if (event.target !== dialog) return;
+			const rect = dialog.getBoundingClientRect();
+			if (event.clientX < rect.left || event.clientX >= rect.right || event.clientY < rect.top || event.clientY >= rect.bottom) dialog.close();
+		});
+		dialog.addEventListener('keydown', event => event.stopPropagation());
+		document.body.append(dialog);
+		dialog.showModal();
+	}
+
+	function generalSection() {
 		const desktop = window.chartdeskApp;
 		const version = el('p', { class: 'version', text: desktop ? `ChartDesk ${ desktop.version }` : '브라우저에서 실행 중' });
 		const items = [
-			el('p', { class: 'title', text: '설정' }),
 			el('button', { class: 'menu-option', 'data-action': 'export-settings', text: '설정 내보내기', onclick: exportSettings }),
 			el('button', { class: 'menu-option', 'data-action': 'import-settings', text: '설정 가져오기', onclick: importSettings }),
 			el('p', { class: 'hint', text: '지표, 작도, 관심종목, 알림, 테마, AI 창 설정을 파일로 옮깁니다. AI API 키는 들어가지 않습니다. 가져오면 지금 설정을 덮어쓰고 화면을 다시 불러옵니다.' }),
-			syncSection(),
-			notifySection(),
-			screenerSection(),
 			version,
-			el('button', { class: 'menu-option', 'data-action': 'changelog', text: '업데이트 내역', onclick: () => window.ChartDeskLab?.openChangelog() }),
+			el('button', { class: 'menu-option', 'data-action': 'changelog', text: '업데이트 내역', onclick: () => {
+				$('settings-dialog').close();
+				window.ChartDeskLab?.openChangelog();
+			} }),
 		];
 		if (desktop) {
 			const status = el('p', { class: 'version', text: desktop.updateStatus() });
@@ -5248,8 +5301,57 @@
 				status.textContent = await desktop.checkForUpdates();
 			} }));
 		}
-		popover.className = 'popover app-menu';
-		openPopover($('settings-btn'), ...items);
+		return el('div', {}, ...items);
+	}
+
+	$('settings-btn').addEventListener('click', () => {
+		const tabs = el('div', { class: 'settings-tabs seg', role: 'tablist', 'aria-label': '설정' });
+		const body = el('div', { class: 'lab-body' });
+		const sections = [['notify', '알림', notifySection], ['sync', '동기화', syncSection], ['general', '일반', generalSection]];
+		const entries = sections.map(([key, title, section], index) => {
+			const id = 'settings-' + key;
+			const tab = el('button', { id: id + '-tab', role: 'tab', text: title, 'aria-controls': id,
+				onclick: () => selectTab(index) });
+			const panel = el('div', { id, role: 'tabpanel', 'aria-labelledby': tab.id }, section());
+			tabs.append(tab);
+			body.append(panel);
+			return { tab, panel };
+		});
+		function selectTab(index) {
+			entries.forEach(({ tab, panel }, i) => {
+				const active = i === index;
+				tab.setAttribute('aria-selected', String(active));
+				tab.tabIndex = active ? 0 : -1;
+				panel.hidden = !active;
+			});
+			body.scrollTop = 0;
+		}
+		tabs.addEventListener('keydown', event => {
+			const current = entries.findIndex(({ tab }) => tab === event.target);
+			const count = entries.length;
+			const next = { ArrowLeft: (current + count - 1) % count, ArrowRight: (current + 1) % count, Home: 0, End: count - 1 }[event.key];
+			if (next === undefined) return;
+			event.preventDefault();
+			selectTab(next);
+			entries[next].tab.focus();
+		});
+		selectTab(0);
+		openAppDialog('settings-dialog', '설정', tabs, body);
+	});
+
+	$('signals-btn').addEventListener('click', () => {
+		const section = screenerSection();
+		const note = el('p', { class: 'hint signals-note', text: '신호·자동매매는 스크리너를 지원하는 PC에서 사용할 수 있습니다.' });
+		openAppDialog('signals-dialog', '신호·자동매매', el('div', { class: 'lab-body' }, section, note));
+	});
+
+	// 조건 검색 창이 열린 뒤 제목도 같은 버튼 이름으로 맞춘다.
+	document.addEventListener('DOMContentLoaded', () => {
+		const button = $('screener-btn');
+		button.addEventListener('click', () => {
+			const title = document.querySelector('.lab-backdrop .lab-head b');
+			if (title) title.textContent = button.textContent;
+		});
 	});
 
 	// 관심종목의 ＋로 고른 종목은 목록에 넣으면서 차트에도 바로 띄운다.
@@ -5331,6 +5433,11 @@
 
 	// 휴대폰의 뒤로 가기: 열린 창을 하나씩 닫는다. 닫을 것이 없으면 false(앱이 뒤로 간다).
 	window.chartdeskBack = () => {
+		const dialog = document.querySelector('.app-dialog[open]');
+		if (dialog) {
+			dialog.close();
+			return true;
+		}
 		if (window.ChartDeskLab?.close()) return true;
 		if (!popover.hidden) {
 			closePopover();

@@ -19,6 +19,8 @@ const find = (box, predicate) => {
 	return node;
 };
 const named = (box, label) => find(box, node => node.textContent === label);
+const okxCard = (box, title) => find(box, n => n.className === 'okx-card' && n.children[0].children[0].textContent.startsWith(title));
+const keyForm = card => find(card, n => n.className === 'sync-row screener-keys');
 const input = (box, label) => find(box, node => node['aria-label'] === label);
 const toggle = (box, label) => find(box, node => node.tag === 'label' && node.children[0].textContent === label).children[1];
 
@@ -26,9 +28,9 @@ function setup({ platform, native, missing, connected = false, readAccount = { c
 	const calls = [];
 	const state = {
 		okxRead: { connected: readAccount.connected }, enabled: false, preset: 'balanced', presets: {
-			balanced: { name: '추천(주식 40·코인 60)', size: 0.1, max: 8, coin: { size: 0.3, max: 8 }, note: '추천 방식의 서버 안내' },
+			balanced: { name: '추천(주식 40·코인 60)', size: 0.1, max: 8, coin: { size: 0.3, max: 8 }, note: '백테스트(2020-06~2026-12, 매일 평가) 연 62%, 최대 낙폭 −32%. 추천 방식의 서버 안내' },
 			basic: { name: '기본', size: 0.25, max: 8, note: '기본 방식의 서버 안내' },
-			aggressive: { name: '공격', size: 0.5, max: 8, note: '공격 방식의 서버 경고' },
+			aggressive: { name: '공격', size: 0.5, max: 8, note: '주식만 매일 평가 시 최대 낙폭 -82%. 권하지 않음' },
 		},
 		strategies: { ibs: { name: 'IBS 눌림' } }, demoTrading: connected, okx: { connected, hint: connected ? '…1234' : '' },
 		positions: [{ sym: 'AMD', kind: 'ibs', day: '2026-12-01', entry: 100, held: 2 }],
@@ -70,13 +72,12 @@ function setup({ platform, native, missing, connected = false, readAccount = { c
 	return app;
 }
 
-test('설정의 메시지 알림 다음에 스크리너를 열고 보유·대기와 최근 50건, 지난 보고서를 표시한다', async () => {
-	assert.match(source, /notifySection\(\),\s*screenerSection\(\),/);
+test('신호 스크리너에 보유·대기와 최근 50건, 지난 보고서를 표시한다', async () => {
 	const { box, calls } = setup({ connected: true });
 	await tick();
 	assert.equal(box.hidden, false);
 	for (const title of ['주식 보유 (1)', '코인 보유 (1)', '코인 대기 (1)', '최근 기록 (50)', 'AMD · IBS 눌림', 'ETH · ICT 롱',
-		'BTC · ICT 숏', '저장된 주식 보고서', '저장된 코인 보고서', '연결됨 …1234', '모의 계좌 자산 12,345.67 USDT']) named(box, title);
+		'BTC · ICT 숏', '저장된 주식 보고서', '저장된 코인 보고서', '…1234', '모의 계좌 자산 12,345.67 USDT']) named(box, title);
 	const records = all(box, n => n.tag === 'li' && n.children[0].textContent.startsWith('종목'));
 	assert.equal(records.length, 50);
 	assert.equal(records[0].children[0].textContent, '종목51 · IBS 눌림');
@@ -98,9 +99,14 @@ test('운용 방식마다 서버의 진입 비율, 자리 수, 최대 노출과 
 		const label = find(box, n => n.tag === 'label' && n.children[0].value === id);
 		assert.equal(label.children[0].checked, id === 'balanced');
 		named(label, preset.name);
-		const lines = all(label, n => n.tag === 'small');
-		assert.deepEqual(lines.map(n => n.textContent), [descriptions[id], preset.note]);
-		assert.equal(lines[1].className === 'down', id === 'aggressive');
+		const card = find(box, n => n.children.includes(label));
+		const details = find(card, n => n.tag === 'details');
+		named(details, '자세히');
+		named(details, descriptions[id]);
+		named(details, preset.note);
+		const summary = find(label, n => n.tag === 'small');
+		assert.equal(summary.textContent, { balanced: '주식 10% · 코인 30% · 연 62% · 최대 낙폭 −32%', basic: '진입 25%', aggressive: '진입 50% · 최대 낙폭 -82% · 권하지 않음' }[id]);
+		assert.equal(summary.className === 'down', id === 'aggressive');
 	}
 	assert.equal(all(box, n => n.textContent.includes('−54%')).length, 0);
 	named(box, '코인은 ICT 롱(20종)과 ㄴ자(8종)만 자동매매하고, 과매도·꼬리·ICT 숏은 참고 알림만 보냅니다.');
@@ -115,20 +121,20 @@ test('부분 설정 저장, OKX 키 연결·삭제와 모의 자동매매 활성
 	await enabled.emit('change');
 	await find(box, n => n.type === 'radio' && n.value === 'aggressive').emit('change');
 	assert.ok(find(box, n => n.type === 'radio' && n.value === 'aggressive').checked);
-	const fields = ['API 키', '시크릿', '암호'].map(label => input(box, `OKX ${ label }`));
+	const fields = ['API 키', '시크릿', '암호 (Passphrase)'].map(label => input(box, `OKX ${ label }`));
 	const values = ['api-key', 'api-secret', 'passphrase'];
 	fields.forEach((n, i) => { assert.equal(n.type, 'password'); n.value = values[i]; });
-	await named(box, '키 저장').emit('click');
+	await named(okxCard(box, '모의투자'), '연결').emit('click');
 	assert.ok(fields.every(n => n.value === ''));
-	assert.ok(find(box, n => n.children?.includes(fields[0])).hidden);
-	named(box, '연결됨 …5678');
+	assert.ok(keyForm(okxCard(box, '모의투자')).hidden);
+	named(box, '…5678');
 	assert.equal(demo.disabled, false);
 	demo.checked = true;
 	await demo.emit('change');
-	await named(box, '키 지우기').emit('click');
+	await named(okxCard(box, '모의투자'), '연결 끊기').emit('click');
 	assert.equal(demo.checked, false);
 	assert.equal(demo.disabled, true);
-	assert.equal(find(box, n => n.children?.includes(fields[0])).hidden, false);
+	assert.equal(keyForm(okxCard(box, '모의투자')).hidden, false);
 	assert.equal(all(box, n => n.textContent.includes('12,345.67')).length, 0);
 	assert.ok(calls.every(c => c.options.credentials === 'same-origin'));
 	const saves = calls.filter(c => c.route === 'config');
@@ -141,10 +147,10 @@ test('키 검증 오류를 그대로 표시하고 실패한 설정은 서버 값
 	const { box, errors, calls } = setup();
 	await tick();
 	errors.config = 'OKX 모의투자 키 확인 실패: 암호가 일치하지 않습니다.';
-	input(box, 'OKX 암호').value = '재입력할 암호';
-	await named(box, '키 저장').emit('click');
+	input(box, 'OKX 암호 (Passphrase)').value = '재입력할 암호';
+	await named(okxCard(box, '모의투자'), '연결').emit('click');
 	assert.equal(named(box, errors.config).role, 'status');
-	assert.equal(input(box, 'OKX 암호').value, '재입력할 암호');
+	assert.equal(input(box, 'OKX 암호 (Passphrase)').value, '재입력할 암호');
 	assert.equal(toggle(box, '모의 자동매매').disabled, true);
 	assert.ok(calls.every(c => c.route !== 'demo'));
 	const enabled = toggle(box, '스크리너 켜기');
@@ -181,21 +187,21 @@ test('안드로이드에서는 요청 없이 숨기고 status 404에서도 섹�
 	}
 });
 
-const readFields = box => ['API 키', '시크릿', '암호/Passphrase'].map(label => input(box, `실계좌 ${ label }`));
+const readFields = box => ['API 키', '시크릿', '암호 (Passphrase)'].map(label => input(box, `실계좌 ${ label }`));
 const balance = { connected: true, uidTail: '7766', equity: 1000, available: 987.654, ipBound: false, positions: [] };
 
 test('실계좌 미연결 카드는 입력 세 칸을 표시하고 빈 값과 권한 오류를 안내한다', async () => {
 	const { box, calls, errors } = setup();
 	await tick();
-	named(box, '내 OKX 계좌 연결 (읽기 전용)');
-	named(box, '연결 안 됨');
+	named(box, '실계좌 · 읽기 전용 (알림에 금액 표시용)');
+	named(okxCard(box, '실계좌'), '미연결');
 	const fields = readFields(box);
-	const connect = named(box, '연결');
+	const connect = named(okxCard(box, '실계좌'), '연결');
 	const form = find(box, n => n.children?.includes(connect));
 	assert.equal(form.hidden, false);
-	assert.ok(fields.every(n => form.children.includes(n) && n.autocomplete === 'off'));
+	assert.ok(fields.every(n => all(form, child => child === n).length && n.autocomplete === 'off'));
 	assert.deepEqual(fields.map(n => n.type), ['text', 'password', 'password']);
-	assert.equal(named(box, '연결 끊기').hidden, true);
+	assert.equal(named(okxCard(box, '실계좌'), '연결 끊기').hidden, true);
 	await connect.emit('click');
 	named(box, '세 칸을 모두 넣으세요');
 	assert.equal(calls.filter(c => c.route === 'account').length, 0);
@@ -225,13 +231,13 @@ test('실계좌 연결 후 잔고를 표시하고 입력값을 지우며 확인�
 	app.readAccount = balance;
 	const fields = readFields(app.box);
 	fields.forEach(n => { n.value = 'test'; });
-	await named(app.box, '연결').emit('click');
-	named(app.box, '연결됨 · UID …7766 · 총 1,000 USDT · 주문 가능 987.65 USDT');
+	await named(okxCard(app.box, '실계좌'), '연결').emit('click');
+	named(app.box, 'UID …7766 · 총 1,000 USDT · 주문 가능 987.65 USDT');
 	named(app.box, 'IP 제한 없음 (권장: OKX에서 이 PC 공인 IP 등록)');
 	named(app.box, '열린 포지션 없음');
 	assert.ok(fields.every(n => n.value === ''));
-	assert.equal(find(app.box, n => n.children?.includes(fields[0])).hidden, true);
-	const disconnect = named(app.box, '연결 끊기');
+	assert.equal(keyForm(okxCard(app.box, '실계좌')).hidden, true);
+	const disconnect = named(okxCard(app.box, '실계좌'), '연결 끊기');
 	assert.equal(disconnect.hidden, false);
 	await disconnect.emit('click');
 	assert.equal(app.calls.at(-1).options.method, 'POST');
@@ -240,7 +246,7 @@ test('실계좌 연결 후 잔고를 표시하고 입력값을 지우며 확인�
 	assert.equal(app.calls.at(-1).route, 'account');
 	assert.equal(app.calls.at(-1).options.method, 'DELETE');
 	assert.equal(app.calls.at(-1).options.body, undefined);
-	named(app.box, '연결 안 됨');
+	named(okxCard(app.box, '실계좌'), '미연결');
 	assert.equal(disconnect.hidden, true);
 });
 
@@ -248,14 +254,14 @@ test('설정을 열면 실계좌 포지션 또는 조회 오류를 표시한다'
 	const positions = [{ instId: 'BTC-USDT-SWAP', pos: '2', avgPx: '95000', upl: '8', lever: '3' }];
 	for (const [readAccount, line] of [
 		[{ ...balance, positions }, 'BTC-USDT-SWAP · 2계약 · 평단 95000 · 미실현 8 USDT · 3배'],
-		[{ connected: true, error: '조회 실패' }, '연결됨 · 지금 못 읽음: 조회 실패'],
+		[{ connected: true, error: '조회 실패' }, '지금 못 읽음: 조회 실패'],
 	]) {
 		const { box, calls } = setup({ readAccount });
 		await tick();
 		assert.equal(calls.at(-1).options.method, 'GET');
 		assert.equal(calls.at(-1).route, 'account');
 		named(box, line);
-		assert.equal(named(box, '연결 끊기').hidden, false);
+		assert.equal(named(okxCard(box, '실계좌'), '연결 끊기').hidden, false);
 	}
 });
 
@@ -264,10 +270,10 @@ test('연결을 끊은 뒤에 도착한 계좌 조회 결과는 표시하지 않
 	let finish;
 	app.readAccount = new Promise(resolve => { finish = resolve; });
 	await tick();
-	await named(app.box, '연결 끊기').emit('click');
+	await named(okxCard(app.box, '실계좌'), '연결 끊기').emit('click');
 	finish(balance);
 	await tick();
-	named(app.box, '연결 안 됨');
-	assert.equal(named(app.box, '연결 끊기').hidden, true);
+	named(okxCard(app.box, '실계좌'), '미연결');
+	assert.equal(named(okxCard(app.box, '실계좌'), '연결 끊기').hidden, true);
 	assert.equal(all(app.box, n => n.textContent.includes('UID …7766')).length, 0);
 });

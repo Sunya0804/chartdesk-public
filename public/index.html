@@ -14,20 +14,23 @@
 		<button class="icon-btn" id="tab-add" title="새 탭"></button>
 		<button class="search-btn" id="search-btn" title="종목 검색: 차트 화면에서 글자를 치거나 / 를 눌러도 열립니다"><span>종목 검색</span><kbd>/</kbd></button>
 		<div class="spacer"></div>
-		<button class="ai-btn" id="screener-btn" title="스크리너: 조건에 맞는 종목을 찾습니다">스크리너</button>
-		<button class="ai-btn" id="ai-btn" title="AI 분석: 지금 차트에 대해 Claude, GPT, Gemini와 대화합니다">✦ AI 분석</button>
-		<div class="seg" id="layout-seg" title="차트 배치">
-			<button data-layout="1">1</button>
-			<button data-layout="2">2</button>
-			<button data-layout="4">4</button>
+		<div class="topbar-actions">
+			<button class="ai-btn" id="screener-btn" title="조건 검색: 지표 조건에 맞는 종목을 찾습니다">조건 검색</button>
+			<button class="ai-btn" id="signals-btn" aria-haspopup="dialog">신호·자동매매</button>
+			<button class="ai-btn" id="ai-btn" title="AI 분석: 지금 차트에 대해 Claude, GPT, Gemini와 대화합니다">✦ AI 분석</button>
+			<button class="ai-btn" id="settings-btn" title="설정" aria-label="설정" aria-haspopup="dialog">설정</button>
+			<div class="seg" id="layout-seg" title="차트 배치">
+				<button data-layout="1">1</button>
+				<button data-layout="2">2</button>
+				<button data-layout="4">4</button>
+			</div>
+			<button class="icon-btn" id="opt-sync" title="십자선 동기화"></button>
+			<button class="icon-btn" id="opt-link" title="심볼 연동: 한 차트의 종목을 바꾸면 함께 바뀝니다"></button>
+			<span class="divider"></span>
+			<button class="icon-btn" id="shot-btn" title="차트 이미지 저장"></button>
+			<button class="icon-btn" id="theme-btn" title="테마 전환"></button>
+			<span class="conn" id="conn">연결 중</span>
 		</div>
-		<button class="icon-btn" id="opt-sync" title="십자선 동기화"></button>
-		<button class="icon-btn" id="opt-link" title="심볼 연동: 한 차트의 종목을 바꾸면 함께 바뀝니다"></button>
-		<span class="divider"></span>
-		<button class="icon-btn" id="shot-btn" title="차트 이미지 저장"></button>
-		<button class="icon-btn" id="theme-btn" title="테마 전환"></button>
-		<button class="icon-btn" id="settings-btn" title="설정 내보내기·가져오기, 버전"></button>
-		<span class="conn" id="conn">연결 중</span>
 	</header>
 
 	<main class="workspace">
