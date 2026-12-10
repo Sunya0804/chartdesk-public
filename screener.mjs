@@ -1511,7 +1511,9 @@ export function createScreener({ settings, loadState, saveState, broadcast, noti
   /** 화면용 현황(server.mjs screenerStatus가 그대로 편다). 실계좌 값은 1분 캐시이고 못 읽으면 null이다. */
   async function status(config, state, now = Date.now()) {
     const creds = liveCreds(config.okxTrade);
-    const { account, records } = creds ? await liveView(creds, now) : { account: null, records: null };
+    // OKX가 느려도 설정 저장·현황 응답을 붙잡지 않도록 2초만 기다린다(늦으면 이번엔 null, 다음 갱신 때 캐시에서 채워진다).
+    const view = creds ? await Promise.race([liveView(creds, now), new Promise((done) => setTimeout(done, 2000, null).unref?.())]) : null;
+    const { account, records } = view ?? { account: null, records: null };
     return { lastTick: lastTick || state.lastTick || null, nextStock: nextStockCheck(now), nextCoinBar: nextCoinBar(now), holdings: holdingsOf(state, account), perf: perfOf(account, records, now), weeklyText: state.weeklyText ?? null };
   }
 

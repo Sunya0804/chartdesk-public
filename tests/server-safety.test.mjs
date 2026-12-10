@@ -194,7 +194,7 @@ test('알림: 첫 전송만 기다리고, 못 간 것은 뒤에서 다시 보낸
 test('알림: 다시 보내도 끝내 못 가면 보관한다', async (t) => {
 	const env = await setup(t, { down: () => true, retryWaits: [10, 10] });
 	await announceUpdateReady('9.9.10');
-	await sleep(120);
+	for (let i = 0; i < 100 && !(await readFile(join(env.dir, 'notify-queue.json'), 'utf8').catch(() => '')); i++) await sleep(20); // 재전송은 백그라운드라 부하가 있으면 늦을 수 있다
 	const queue = JSON.parse(await readFile(join(env.dir, 'notify-queue.json'), 'utf8'));
 	assert.equal(queue.telegram.length, 1);
 	assert.equal(queue.discord.length, 1);
