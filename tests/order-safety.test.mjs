@@ -2,6 +2,7 @@
 // 실제 OKX·야후로 나가지 않는다. fetch를 가짜로 바꿔 주소별로 답한다.
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
+import { BAR } from '../screener-coins.mjs';
 import { createScreener, coinOrders, dayOf, desk, presetOf, stockOrders, STRATEGIES } from '../screener.mjs';
 
 const DAY = 86400;
@@ -18,10 +19,15 @@ function daily() {
  * OKX·야후 흉내. world.orders: clOrdId → 거래소에 있는 주문(POST가 성공하면 생긴다).
  * postFails(body): 주문 POST 응답을 끊을지. accepts: 응답이 끊겨도 주문은 접수됨. fill(body): 체결 수량(기본은 전량).
  */
-function fakeWorld(t, { equity = 1000, pending = [], positions = [], postFails = () => false, accepts = false, fill = (body) => body.sz, lookupFails = false } = {}) {
+function fakeWorld(t, { equity = 1000, pending = [], positions = [], postFails = () => false, accepts = false, fill = (body) => body.sz, lookupFails = false, cancelFails = false } = {}) {
 	const world = { calls: [], orders: {}, pending };
 	t.mock.method(globalThis, 'fetch', async (url, init = {}) => {
 		const u = new URL(url), path = u.pathname, method = init.method ?? 'GET', body = init.body ? JSON.parse(init.body) : null;
+		if (u.hostname.includes('binance')) { // BTC만 4시간봉 320개(가격 100 그대로), 나머지는 못 받음
+			if (u.searchParams.get('symbol') !== 'BTCUSDT') return new Response('', { status: 404 });
+			const last = (Math.floor((Date.now() / 1000 - 60) / BAR) * BAR - BAR) * 1000;
+			return new Response(JSON.stringify(Array.from({ length: 320 }, (_, i) => [last - (319 - i) * BAR * 1000, '100', '101', '99', '100', '1', last - (319 - i) * BAR * 1000 + BAR * 1000 - 1])));
+		}
 		if (u.hostname.includes('yahoo')) {
 			const bars = daily();
 			return new Response(JSON.stringify({ chart: { result: [{ timestamp: bars.map((b) => b.time), indicators: { quote: [{ high: bars.map((b) => b.high), low: bars.map((b) => b.low), close: bars.map((b) => b.close) }] } }] } }));
@@ -32,7 +38,7 @@ function fakeWorld(t, { equity = 1000, pending = [], positions = [], postFails =
 		const reply = (data) => new Response(JSON.stringify({ code: '0', data }));
 		if (path.endsWith('/trade/order') && method === 'POST') {
 			const failed = postFails(body);
-			if (!failed || accepts) world.orders[body.clOrdId] = { ordId: `o-${body.clOrdId}`, clOrdId: body.clOrdId, accFillSz: fill(body), state: Number(fill(body)) > 0 ? 'filled' : 'canceled' };
+			if (!failed || accepts) world.orders[body.clOrdId] = { ordId: `o-${body.clOrdId}`, clOrdId: body.clOrdId, accFillSz: fill(body), state: Number(fill(body)) >= Number(body.sz) ? 'filled' : 'canceled' };
 			if (failed) throw new Error('The operation was aborted due to timeout');
 			return reply([{ ordId: `o-${body.clOrdId}`, clOrdId: body.clOrdId }]);
 		}
@@ -41,6 +47,7 @@ function fakeWorld(t, { equity = 1000, pending = [], positions = [], postFails =
 			if (lookupFails || !order) return new Response(JSON.stringify({ code: '51603', msg: 'Order does not exist', data: [] }));
 			return reply([order]);
 		}
+		if (cancelFails && path.endsWith('/cancel-order')) return new Response(JSON.stringify({ code: '1', msg: '', data: [{ sCode: '50001', sMsg: 'Service temporarily unavailable' }] }));
 		const sym = (u.searchParams.get('instId') ?? '').replace('-USDT-SWAP', '');
 		return reply(path.endsWith('/account/config') ? [{ perm: 'read_only,trade', posMode: 'net_mode' }]
 			: path.endsWith('/account/balance') ? [{ details: [{ ccy: 'USDT', eq: String(equity), availBal: String(equity) }] }]
@@ -128,7 +135,10 @@ test('청산 주문 응답이 끊겨도 접수됐으면 정리된 것으로 보�
 	const world = fakeWorld(t, { postFails: () => true, accepts: true, pending: [{ algoId: 'a1', algoClOrdId: 'cdabc' }], positions: [{ instId: 'NVDA-USDT-SWAP', pos: '1' }] });
 	const x = { sym: 'NVDA', kind: 'ibs', demo: { sz: '1.00', tag: 'cdabc', acct: 'live', guarded: true } };
 	await stockOrders(desk(live, presetOf(live)), { exits: [x], entries: [] });
-	assert.equal(posts(world, true)[0].body.clOrdId, 'cdabcc');
+	const id = posts(world, true)[0].body.clOrdId;
+	assert.match(id, /^cdabc[a-z0-9]+c$/); // 시도마다 다른 ID, '신호 청산' 체결 알림이 알아보도록 cd…c
+	assert.ok(id.length <= 32 && world.calls.some((c) => c.method === 'GET' && c.query.includes(`clOrdId=${id}`))); // 접수 조회도 그 시도의 ID로
+	assert.equal(x.demo.closeId, id);
 	assert.deepEqual([x.closeFailed, x.settled], [undefined, true]);
 	assert.ok(world.calls.some((c) => c.path.endsWith('/cancel-algos')));
 });
@@ -171,7 +181,7 @@ test('매도에 실패한 포지션은 pendingExit로 남고, 다음 마감에 �
 
 	// 다음 마감: 평가로는 보유(보유 일수를 되돌려 조건이 사라진 상황)여도 무조건 청산 대상이다.
 	t.mock.restoreAll();
-	world = fakeWorld(t);
+	world = fakeWorld(t, { positions: [{ instId: 'AAPL-USDT-SWAP', pos: '1' }] });
 	box.state = { ...box.state, lastDay: yesterday(), ordering: undefined, positions: [{ ...stuck, lastDay: yesterday(), held: 1 }] };
 	await box.screener.run();
 	assert.equal(posts(world, true).length, 1);
@@ -245,4 +255,77 @@ test('IBS 매수는 매도 지정가와 함께 진입가 −25% 비상 손절을
 	world.calls.length = 0;
 	await stockOrders(desk(live, presetOf(live)), { exits: [], entries: [], keep: [{ sym: 'NVDA', kind: 'ibs', demo: e.demo }], stopLines: { NVDA: 200 } });
 	assert.ok(!world.calls.some((c) => c.path.endsWith('/order-algo')));
+});
+
+test('청산 재시도는 시도마다 다른 clOrdId로, 장부 수량이 아니라 거래소에 실제 남은 수량만 판다', async (t) => {
+	const demo = { sz: '1.00', tag: 'cdabc', acct: 'live' };
+	const exit = () => ({ sym: 'NVDA', kind: 'ibs', demo });
+	// 첫 시도: 1.00 중 0.4만 체결되고 나머지는 취소됐다 → 실패로 장부에 남긴다.
+	let world = fakeWorld(t, { fill: () => '0.4', positions: [{ instId: 'NVDA-USDT-SWAP', pos: '0.6' }] });
+	let x = exit(), d = desk(live, presetOf(live));
+	await stockOrders(d, { exits: [x], entries: [] });
+	assert.equal(x.closeFailed, true);
+	assert.ok((await linesOf(d)).some((line) => /청산이 일부만 체결됐습니다\(1\.00계약 중 0\.4계약\)/.test(line)));
+	const firstId = posts(world, true)[0].body.clOrdId, firstOrders = world.orders;
+	assert.equal(demo.closeId, firstId);
+
+	// 재시도: 지난 시도의 체결분(0.4)을 빼고 거래소에 남은 0.6만, 새 ID로.
+	t.mock.restoreAll();
+	world = fakeWorld(t, { positions: [{ instId: 'NVDA-USDT-SWAP', pos: '0.6' }] });
+	Object.assign(world.orders, firstOrders);
+	x = exit();
+	await stockOrders(desk(live, presetOf(live)), { exits: [x], entries: [] });
+	const [retry] = posts(world, true);
+	assert.equal(retry.body.sz, '0.60');
+	assert.notEqual(retry.body.clOrdId, firstId);
+	assert.match(retry.body.clOrdId, /^cdabc[a-z0-9]+c$/);
+	assert.deepEqual([x.closeFailed, x.settled, demo.sz], [undefined, true, '0.60']);
+
+	// 지난 시도를 조회하지 못해도 거래소 포지션이 장부보다 작으면 그만큼만 판다.
+	t.mock.restoreAll();
+	world = fakeWorld(t, { positions: [{ instId: 'NVDA-USDT-SWAP', pos: '0.25' }] });
+	Object.assign(demo, { sz: '1.00', closeId: 'cdabcgonec' });
+	await stockOrders(desk(live, presetOf(live)), { exits: [exit()], entries: [] });
+	assert.equal(posts(world, true)[0].body.sz, '0.25');
+
+	// 거래소에 남은 수량이 0이면 주문 없이 정리된 것으로 장부를 닫는다.
+	t.mock.restoreAll();
+	world = fakeWorld(t);
+	Object.assign(demo, { sz: '1.00', closeId: 'cdabcgonec' });
+	x = exit();
+	d = desk(live, presetOf(live));
+	await stockOrders(d, { exits: [x], entries: [] });
+	assert.equal(posts(world, true).length, 0);
+	assert.deepEqual([x.closeFailed, x.settled], [undefined, true]);
+	assert.ok((await linesOf(d)).some((line) => /NVDA은 이미 정리돼 있습니다/.test(line)));
+});
+
+test('지정가 취소에 실패하면 표시를 남기고, 다음 봉에 조건과 상관없이 다시 취소한다', async (t) => {
+	const lastBar = Math.floor((Date.now() / 1000 - 60) / BAR) * BAR - BAR;
+	// 너무 멀리 가서(고가 101 ≥ 취소선 90) 이번 봉에 취소해야 하는 실계좌 대기 지정가.
+	const order = { sym: 'BTC', kind: 'ictLong', dir: 1, entry: 50, stop: 40, cancel: 90, atr: 2, waited: 0, lastBar: lastBar - BAR, placed: lastBar - BAR, demo: { sz: '1', ordId: 'o7', tag: 'cdbtc', acct: 'live' } };
+	const cancelPosts = (world) => world.calls.filter((c) => c.path.endsWith('/cancel-order'));
+	let world = fakeWorld(t, { cancelFails: true });
+	const box = harness({ enabled: true, ...live }, { lastDay: dayOf(daily().at(-1).time), positions: [], coin: { lastBar: lastBar - BAR, positions: [], pending: [order] } });
+	await box.screener.run();
+	assert.equal(cancelPosts(world).length, 1);
+	let [left] = box.state.coin.pending;
+	assert.deepEqual([box.state.coin.pending.length, left.cancelFailed, left.demo.ordId, left.settled], [1, true, 'o7', undefined]);
+	assert.match(box.state.coin.lastReport, /지정가 취소 실패: BTC\. 대기 목록에 남겨 두고 다음 봉에 다시 취소합니다/);
+
+	// 다음 봉: 새 봉이 없어 평가로는 그냥 대기지만, 표시가 있어 다시 취소한다.
+	t.mock.restoreAll();
+	world = fakeWorld(t);
+	box.state = { ...box.state, ordering: undefined, coin: { ...box.state.coin, lastBar: lastBar - BAR } };
+	await box.screener.run();
+	assert.deepEqual(cancelPosts(world).map((c) => c.body.ordId), ['o7']);
+	assert.equal(box.state.coin.pending.length, 0);
+
+	// 표시가 없는 대기 주문은 그대로 둔다.
+	t.mock.restoreAll();
+	world = fakeWorld(t);
+	({ cancelFailed: left, ...left } = { ...order, lastBar });
+	box.state = { ...box.state, ordering: undefined, coin: { lastBar: lastBar - BAR, positions: [], pending: [left] } };
+	await box.screener.run();
+	assert.deepEqual([cancelPosts(world).length, box.state.coin.pending.length], [0, 1]);
 });
