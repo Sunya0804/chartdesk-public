@@ -1135,7 +1135,12 @@ async function pollTelegram() {
 
 async function screenerStatus(config) {
   const state = await loadScreenerState();
+  const telegram = notifyOf(await readKeys()).telegram;
   return {
+    // lastTick·nextStock·nextCoinBar(ms), holdings, perf, weeklyText: screener.status() 참고.
+    ...(await screener.status(config, state)),
+    // 처음 설정 체크리스트용.
+    checks: { telegram: Boolean(telegram?.token && telegram?.chatId), tradeKey: Boolean(config.okxTrade?.key), screener: Boolean(config.enabled), live: Boolean(config.liveTrading) },
     enabled: Boolean(config.enabled),
     preset: PRESETS[config.preset] ? config.preset : "balanced",
     presets: PRESETS,

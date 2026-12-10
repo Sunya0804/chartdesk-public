@@ -26,12 +26,12 @@ const records = [
 	record('AMD', Date.UTC(2026, 10, 20, 21, 5), Date.UTC(2026, 10, 25, 21, 5), 200, 210, 5, -0.1, -0.1),
 ];
 
-test('월요일 한국 8시 뒤에만 주간 보고 칸이 생긴다', () => {
-	assert.equal(weekSlot(utc(13, 22, 59)), null); // 월 07:59
+test('주간 보고 칸은 가장 최근에 지난 월요일 한국 8시의 날짜다', () => {
+	assert.equal(weekSlot(utc(13, 22, 59)), '2026-12-07'); // 월 07:59는 아직 지난주
 	assert.equal(weekSlot(utc(13, 23, 0)), '2026-12-14'); // 월 08:00
 	assert.equal(weekSlot(utc(14, 14, 59)), '2026-12-14'); // 월 23:59
-	assert.equal(weekSlot(utc(14, 23, 0)), null); // 화 08:00
-	assert.equal(weekSlot(utc(12, 23, 0)), null); // 일 08:00
+	assert.equal(weekSlot(utc(14, 23, 0)), '2026-12-14'); // 화 08:00
+	assert.equal(weekSlot(utc(12, 23, 0)), '2026-12-07'); // 일 08:00
 });
 
 test('닫힌 포지션을 장부의 전략과 맞추고 슬리피지·비용 반영 수익률을 구한다', () => {
@@ -82,7 +82,7 @@ test('100건이 꽉 차면 다음 쪽을 after로 이어 읽는다', async () =>
 
 function setup(t, { okxTrade = { key: 'k', secret: 's', passphrase: 'p' }, data = records } = {}) {
 	const calls = [], sent = [];
-	let saved = { ...state };
+	let saved = { ...state, weekly: '2026-12-07' }; // 지난주 보고는 이미 보냈다
 	t.mock.method(globalThis, 'fetch', async (url, init = {}) => {
 		calls.push({ path: new URL(url).pathname, method: init.method ?? 'GET', headers: init.headers ?? {} });
 		return new Response(JSON.stringify({ code: '0', data }));
@@ -112,7 +112,7 @@ test('force면 아무 때나 보내고 보낸 칸은 건드리지 않으며, 거
 	let s = setup(t, { data: [] });
 	await s.screener.weekly(utc(10, 3), { force: true });
 	assert.equal(s.sent[0].body, '이번 주 실거래 없음');
-	assert.equal(s.state().weekly, undefined);
+	assert.equal(s.state().weekly, '2026-12-07');
 	t.mock.restoreAll();
 	s = setup(t, { okxTrade: null });
 	await s.screener.weekly(NOW); // 정기 발송은 키가 없으면 조용히 넘어간다

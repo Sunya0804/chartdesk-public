@@ -21,10 +21,10 @@ const signed = (value) => `${value >= 0 ? "+" : ""}${value.toFixed(2)}`;
 const pct = (value) => `${signed(value * 100)}%`;
 const mean = (list) => list.reduce((sum, v) => sum + v, 0) / list.length;
 
-/** 주간 보고를 보낼 칸(한국 날짜). 월요일 8시 뒤가 아니면 null. */
+/** 주간 보고를 보낼 칸: 가장 최근에 지난 월요일 8시(한국)의 날짜. 월요일 8시를 놓쳐도(PC 꺼짐) 그 주 안의 다음 확인에서 보낸다. */
 export function weekSlot(now = Date.now()) {
-  const kst = new Date(now + KST);
-  return kst.getUTCDay() === 1 && kst.getUTCHours() >= 8 ? kst.toISOString().slice(0, 10) : null;
+  const kst = new Date(now + KST - 8 * HOUR); // 8시를 하루의 시작으로 본다
+  return new Date(kst.getTime() - ((kst.getUTCDay() + 6) % 7) * DAY).toISOString().slice(0, 10);
 }
 
 /** 실계좌에서 닫힌 포지션 전부(OKX가 보관하는 최근 3개월). get(주소) → data 배열. */
@@ -107,17 +107,18 @@ export function weeklyLines(records, state, now = Date.now()) {
 
 /**
  * settings·loadState·saveState·broadcast는 createScreener가 받은 것 그대로. get(거래 키, 주소): 실계좌 GET.
- * 돌려주는 weekly(now, { force }): 월요일 8시 뒤 한 번만 보낸다. force면 시각과 상관없이 지금 보내고 보낸 칸 기록은 건드리지 않는다.
+ * 돌려주는 weekly(now, { force }): 주마다(월요일 8시 기준) 한 번만 보낸다. force면 시각과 상관없이 지금 보내고 보낸 칸 기록은 건드리지 않는다.
  * 거래 키가 없으면 정기 발송은 건너뛰고(브리핑과 같음), force일 때만 '실거래 없음'을 보낸다.
  */
 export function createWeekly({ settings, loadState, saveState, broadcast, get }) {
   return async function weekly(now = Date.now(), { force = false } = {}) {
     const slot = weekSlot(now), state = await loadState();
-    if (!force && (!slot || state.weekly === slot)) return;
+    if (!force && state.weekly === slot) return;
     const config = await settings(), title = "ChartDesk 실계좌 주간 보고";
     if (!config.okxTrade?.key) return force ? broadcast(title, "이번 주 실거래 없음 (실계좌 거래 키가 연결돼 있지 않습니다)") : undefined;
     const lines = weeklyLines(await closedPositions((path) => get(config.okxTrade, path)), state, now);
-    if (!force) await saveState({ ...(await loadState()), weekly: slot });
+    // weeklyText: 화면에 보여 줄 마지막 보고 본문.
+    await saveState({ ...(await loadState()), ...(force ? {} : { weekly: slot }), weeklyText: lines.join("\n") });
     const day = (time) => new Date(time + KST).toISOString().slice(5, 10).replace("-", "/");
     return broadcast(`${title} · ${day(now - 7 * DAY)}~${day(now)}`, lines.join("\n"));
   };
