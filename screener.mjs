@@ -17,7 +17,8 @@ export const STRATEGIES = {
   // typical: 2020-06~ 백테스트 보유 기간(chartdesk-quant/claude/bt/holding-stocks.cjs).
   // limitAtr: 사자마자 걸어 둘 매도 지정가 = 신호일 고가 + limitAtr×ATR. 고가 그대로(+0)는 건당 +0.59→+0.30%로 나빴고 +1 ATR은 +0.51%(univ-stock/out.txt).
   // maxLever: 손절이 없어 거래소 레버리지를 2배까지만 쓴다. 4배면 약 −24%에서 청산되는데 2020-06~ 2,657건 중 1건(MU 2026-10)이 거기까지 빠졌다. 비중은 같아 수익은 그대로.
-  ibs: { name: "IBS 눌림", sectors: ["반도체", "빅테크"], maxHold: 5, limitAtr: 1, maxLever: 2, typical: "보통 3거래일 · 길어야 5거래일" },
+  // emergencyStop: 진입가 −25% 비상 손절을 거래소에 같이 건다. 백테스트 2,657건 중 MAE −25% 이하 1건 · 2배 격리 청산선 약 −48%보다 안쪽.
+  ibs: { name: "IBS 눌림", sectors: ["반도체", "빅테크"], maxHold: 5, limitAtr: 1, maxLever: 2, emergencyStop: 0.25, typical: "보통 3거래일 · 길어야 5거래일" },
   // 고정 익절(+2~+10 ATR, +10~+50%)은 모두 50일선 청산보다 나빠 걸지 않는다.
   trend: { name: "50일선 추세", sectors: ["반도체", "고변동성장"], maxHold: 300, typical: "보통 4거래일(대부분 금방 손절) · 4번 중 1번은 15거래일 넘게, 10번 중 1번은 50거래일 넘게" },
 };
@@ -447,12 +448,41 @@ async function demoTrader(credentials, preset, { lever = 1, limits = null, guard
     const text = sz.toFixed(decimals(spec.lotSz)), id = tag();
     await okx(credentials, "POST", "/api/v5/account/set-leverage", { instId: instId(sym), lever: String(Math.min(lever, maxLever, Number(spec.lever) || lever)), mgnMode: "isolated", ...sideOf(dir) });
     const attach = sl || tp ? [{ attachAlgoClOrdId: id, ...(sl ? { slTriggerPx: toStep(sl, spec.tickSz), slOrdPx: "-1" } : {}), ...(tp ? { tpTriggerPx: toStep(tp, spec.tickSz), tpOrdPx: "-1" } : {}) }] : undefined;
-    const [order] = await okx(credentials, "POST", "/api/v5/trade/order", {
-      instId: instId(sym), tdMode: "isolated", side: dir > 0 ? "buy" : "sell", ordType: limit ? "limit" : "market", sz: text, clOrdId: id,
-      ...(limit ? { px: toStep(limit, spec.tickSz) } : {}), ...sideOf(dir), ...(attach ? { attachAlgoOrds: attach } : {}),
-    });
+    let order, seen = null;
+    try {
+      [order] = await okx(credentials, "POST", "/api/v5/trade/order", {
+        instId: instId(sym), tdMode: "isolated", side: dir > 0 ? "buy" : "sell", ordType: limit ? "limit" : "market", sz: text, clOrdId: id,
+        ...(limit ? { px: toStep(limit, spec.tickSz) } : {}), ...sideOf(dir), ...(attach ? { attachAlgoOrds: attach } : {}),
+      });
+    } catch (error) {
+      // 응답이 끊겨도(시간 초과·네트워크·5xx) 주문은 접수됐을 수 있다. 미리 정한 clOrdId로 찾아 있을 때만 성공으로 본다.
+      order = seen = await lookup(sym, id);
+      if (!order) throw error;
+      lines.push(`${name} ${sym} 주문 응답이 끊겼지만 거래소에 접수된 것을 확인했습니다`);
+    }
     // guarded: 거래소에 손절·익절을 같이 걸었다. 정리할 때 그 주문이 사라졌으면 거래소가 이미 체결한 것으로 본다.
-    return { sz: text, ordId: order?.ordId, tag: id, acct: credentials.live ? "live" : "demo", ...(sl ? { stop: sl } : {}), ...(sl || tp ? { guarded: true } : {}) };
+    const demo = { sz: text, ordId: order?.ordId, tag: id, acct: credentials.live ? "live" : "demo", ...(sl ? { stop: sl } : {}), ...(sl || tp ? { guarded: true } : {}) };
+    if (limit && seen?.state !== "canceled") return demo; // 지정가는 걸려 있는 주문이라 체결 수량을 여기서 보지 않는다
+    // 시장가: 실제 체결 수량을 장부에 적는다. 못 읽으면 주문한 수량 그대로 둔다(줄이기 주문이라 많아도 더 팔리지 않는다).
+    seen ??= await lookup(sym, id);
+    const filled = Number(seen?.accFillSz);
+    if (!seen || !Number.isFinite(filled)) return demo;
+    if (!(filled > 0)) {
+      if (seen.state === "canceled") throw new Error("주문이 체결되지 않고 취소됐습니다");
+      lines.push(`${name} ${sym} 체결 수량을 아직 확인하지 못했습니다. OKX에서 확인하세요`);
+      return demo;
+    }
+    if (filled < sz - 1e-9) {
+      demo.sz = filled.toFixed(decimals(spec.lotSz));
+      lines.push(`${name} ${sym} 부분 체결: 주문 ${text}계약 중 ${demo.sz}계약만 체결됐습니다`);
+    }
+    return demo;
+  }
+
+  /** 우리가 정한 clOrdId로 주문을 찾는다. 없거나 못 읽으면 null(다른 주문을 우리 것으로 착각하지 않게 clOrdId가 같을 때만). */
+  async function lookup(sym, id) {
+    const [order] = await okx(credentials, "GET", `/api/v5/trade/order?instId=${instId(sym)}&clOrdId=${id}`).catch(() => []);
+    return order?.clOrdId === id ? order : null;
   }
 
   /** 고점(저점)에서 distance만큼 따라붙는 추적 손절. 거래소가 장중에 처리한다. */
@@ -495,11 +525,16 @@ async function demoTrader(credentials, preset, { lever = 1, limits = null, guard
     try {
       await okx(credentials, "POST", "/api/v5/trade/order", { instId: instId(sym), tdMode: "isolated", side: dir > 0 ? "sell" : "buy", ordType: "market", sz: demo.sz, reduceOnly: true, clOrdId: `${demo.tag}c`, ...sideOf(dir) });
     } catch (error) {
-      // 줄일 포지션이 정말 없을 때만 끝난 것으로 본다. 네트워크 오류 등은 실패로 알린다.
-      if ((await openSize(sym)) > 0) throw error;
-      gone(sym);
-      await forget({ sym, demo });
-      return "already";
+      // 응답만 끊기고 주문은 접수됐으면(지난번 시도 포함) 정리된 것이다.
+      const sent = await lookup(sym, `${demo.tag}c`);
+      if (!sent || sent.state === "canceled") {
+        // 줄일 포지션이 정말 없을 때만 끝난 것으로 본다. 네트워크 오류 등은 실패로 알린다.
+        if ((await openSize(sym)) > 0) throw error;
+        gone(sym);
+        await forget({ sym, demo });
+        return "already";
+      }
+      lines.push(`${name} ${sym} 청산 주문 응답이 끊겼지만 거래소에 접수된 것을 확인했습니다`);
     }
     await forget({ sym, demo });
     return true;
@@ -572,6 +607,7 @@ export function desk(config, preset, guard = null) {
   const creds = { live: liveCreds(config.okxTrade), demo: demoCreds(config.okx) };
   const active = config.liveTrading && creds.live ? "live" : config.demoTrading && creds.demo ? "demo" : null;
   const cache = {}, lever = leverOf(config), notes = new Map(); // notes: 신호(entry·exit 객체) → { result, reason }
+  const warns = []; // 계좌 도우미를 못 만들 때(키 없음) 알림에 붙일 줄
   const of = (acct = "demo") => {
     if (!creds[acct]) return Promise.resolve(null);
     cache[acct] ??= demoTrader(creds[acct], preset, { lever, limits: acct === "live" ? LIVE_LIMITS : null, guard: acct === "live" ? guard : null })
@@ -586,11 +622,19 @@ export function desk(config, preset, guard = null) {
   async function summary() {
     const traders = await Promise.all(Object.values(cache));
     const main = active ? await of(active) : null;
-    const lines = traders.flatMap((t) => t.lines);
+    const lines = [...warns, ...traders.flatMap((t) => t.lines)];
     if (main && !main.failed) lines.push(`${main.name} 계좌 자산 ${main.equity.toFixed(2)} USDT`);
     return lines.length ? { lines } : null;
   }
-  return { active, creds, of, usable, summary, notes, guard };
+  // checkpoint: 주문이 성공할 때마다 부르는 장부 저장 함수(stocks·coins가 넣는다).
+  return { active, creds, of, usable, summary, notes, guard, warns, checkpoint: null };
+}
+
+/** 키를 지운 계좌의 포지션·주문은 앱이 건드릴 수 없다. 끝난 것으로 적지 않고 장부에 남기며 알린다. */
+function noKey(d, acct, sym, what) {
+  if (d.creds[acct]) return false;
+  d.warns.push(`⚠️ ${sym} ${acct === "live" ? "실계좌" : "모의"} 키가 없어 ${what}하지 못했습니다(장부에 남김)`);
+  return true;
 }
 
 /** 새 진입을 통째로 못 넣은 이유. */
@@ -600,14 +644,19 @@ const failNote = (t) => (!t ? { result: "failed", reason: "계좌 연결 실패"
 /** 주식: 매도 → 추세 손절 올리기 → 새 매수(추세는 손절, IBS는 매도 지정가를 거래소에 같이 건다). 주문 정보는 entries[i].demo에 적는다. */
 export async function stockOrders(d, { exits, entries, keep = [], stopLines = {}, prices = {} }) {
   for (const x of exits) {
-    if (!x.demo?.sz) continue;
-    if (!d.creds[x.demo.acct ?? "demo"]) { // 키를 지운 계좌의 포지션은 앱이 관리할 수 없다
-      d.notes.set(x, { result: "skipped", reason: "계좌 키 없음" });
+    // settled: 정리가 끝났다(걸린 주문이 없거나 매도 성공). 그렇지 않은 매도는 장부에 남는다.
+    if (!x.demo?.sz) {
+      x.settled = true;
+      continue;
+    }
+    if (noKey(d, x.demo.acct ?? "demo", x.sym, "청산")) {
+      (x.closeFailed = true), d.notes.set(x, { result: "failed", reason: "계좌 키 없음" });
       continue;
     }
     const t = await d.usable(x.demo.acct);
     // 못 판 포지션은 closeFailed로 표시해 장부에 남긴다(거래소에 아직 있으므로).
     if (!(t && (await t.attempt(`매도 ${x.sym} ${x.demo.sz}계약`, () => t.close({ sym: x.sym, dir: 1, demo: x.demo }))))) (x.closeFailed = true), d.notes.set(x, failNote(t));
+    else (x.settled = true), await d.checkpoint?.();
   }
   for (const p of keep) {
     const stop = stopLines[p.sym] * 0.98;
@@ -618,11 +667,12 @@ export async function stockOrders(d, { exits, entries, keep = [], stopLines = {}
   const t = (entries.length && d.active && (await d.usable(d.active))) || null;
   if (!t || !(await t.underLossLimit())) return entries.forEach((e) => d.notes.set(e, blockNote(d, t)));
   for (const e of entries) {
-    const guard = e.kind === "trend" ? { sl: e.stopLine * 0.98 } : { tp: e.target + STRATEGIES.ibs.limitAtr * e.atr };
+    const price = prices[e.sym] ?? e.price;
+    const guard = e.kind === "trend" ? { sl: e.stopLine * 0.98 } : { tp: e.target + STRATEGIES.ibs.limitAtr * e.atr, sl: price * (1 - STRATEGIES.ibs.emergencyStop) };
     // 레버리지는 종목 단위라, 같은 종목을 IBS로 들고 있으면 추세 진입도 IBS 한도를 따른다(올리면 IBS 쪽 청산선이 다시 가까워진다).
     const ibsHeld = e.kind === "ibs" || keep.some((p) => p.sym === e.sym && p.kind === "ibs" && p.demo?.acct === d.active);
-    const demo = await t.attempt(`매수 ${e.sym}`, () => t.open({ sym: e.sym, dir: 1, price: prices[e.sym] ?? e.price, ...guard, ...(ibsHeld ? { maxLever: STRATEGIES.ibs.maxLever } : {}) }));
-    if (demo) e.demo = demo;
+    const demo = await t.attempt(`매수 ${e.sym}`, () => t.open({ sym: e.sym, dir: 1, price, ...guard, ...(ibsHeld ? { maxLever: STRATEGIES.ibs.maxLever } : {}) }));
+    if (demo) (e.demo = demo), await d.checkpoint?.();
     else d.notes.set(e, failNote(t));
   }
 }
@@ -631,30 +681,42 @@ export async function stockOrders(d, { exits, entries, keep = [], stopLines = {}
 export async function coinOrders(d, result) {
   for (const x of result.exits) {
     for (const [demo, label] of [[x.demo, `청산 ${x.sym}`], [x.added?.demo, `청산 ${x.sym} 불타기분`]]) {
-      if (!demo || !d.creds[demo.acct ?? "demo"]) continue;
+      if (!demo) continue;
+      if (noKey(d, demo.acct ?? "demo", x.sym, "청산")) {
+        (x.closeFailed = true), d.notes.set(x, { result: "failed", reason: "계좌 키 없음" });
+        continue;
+      }
       const t = await d.usable(demo.acct);
       if (!(t && (await t.attempt(label, () => t.close({ ...x, demo }))))) (x.closeFailed = true), d.notes.set(x, failNote(t));
     }
+    if (!x.closeFailed) (x.settled = true), (x.demo || x.added?.demo) && (await d.checkpoint?.());
   }
   for (const c of result.cancels) {
-    if (!c.demo || !d.creds[c.demo.acct ?? "demo"]) continue;
+    if (c.demo && noKey(d, c.demo.acct ?? "demo", c.sym, "지정가를 취소")) c.cancelFailed = true;
+    if (!c.demo || c.cancelFailed) {
+      c.settled = !c.cancelFailed;
+      continue;
+    }
     const t = await d.usable(c.demo.acct);
-    if (!(t && (await t.attempt(`지정가 취소 ${c.sym}`, () => t.cancel(c))))) c.cancelFailed = true;
+    if (t && (await t.attempt(`지정가 취소 ${c.sym}`, () => t.cancel(c)))) c.settled = true;
+    else c.cancelFailed = true;
   }
   for (const p of result.keep) {
     const t = p.demo && (await d.usable(p.demo.acct));
     if (!t) continue;
     if (p.kind === "ictLong" && p.trailing && !p.demo.trail) {
-      if (await t.attempt(`추적 손절 ${p.sym}`, () => t.trail({ ...p, distance: 3 * p.atr }).then(() => true))) p.demo.trail = true;
+      if (await t.attempt(`추적 손절 ${p.sym}`, () => t.trail({ ...p, distance: 3 * p.atr }).then(() => true))) (p.demo.trail = true), await d.checkpoint?.();
     }
+    // 늦었거나 지난번에 끊긴 봉(noAdds)은 불타기도 내지 않는다. skipped를 적어 다음 봉에 뒤늦게 사지도 않는다(신호만 기록).
+    if (result.noAdds && p.added && !p.added.demo) p.added.skipped = true;
     // 불타기분: 시장가로 같은 크기를 더 사고, 손절은 지금 손절선, 추적 중이면 같은 폭으로 따로 건다. 노출이 늘어나므로 하루 손실 한도를 지킨다.
-    if (p.added && !p.added.demo && (await t.underLossLimit())) {
+    if (p.added && !p.added.demo && !p.added.skipped && (await t.underLossLimit())) {
       const demo = await t.attempt(`불타기 ${p.sym}`, () => t.open({ sym: p.sym, dir: p.dir, price: p.added.price, sl: p.stop }));
-      if (demo) p.added.demo = demo;
+      if (demo) (p.added.demo = demo), await d.checkpoint?.();
     }
     const distance = p.kind === "lshape" ? 4 * p.atr : 3 * p.atr;
     if (p.added?.demo && !p.added.demo.trail && (p.kind === "lshape" || p.trailing)) {
-      if (await t.attempt(`추적 손절 ${p.sym} 불타기분`, () => t.trail({ ...p, demo: p.added.demo, distance }).then(() => true))) p.added.demo.trail = true;
+      if (await t.attempt(`추적 손절 ${p.sym} 불타기분`, () => t.trail({ ...p, demo: p.added.demo, distance }).then(() => true))) (p.added.demo.trail = true), await d.checkpoint?.();
     }
   }
   const t = (result.entries.length && d.active && (await d.usable(d.active))) || null;
@@ -668,6 +730,7 @@ export async function coinOrders(d, result) {
     }
     e.demo = demo;
     if (e.kind === "lshape") await t.attempt(`추적 손절 ${e.sym}`, () => t.trail({ sym: e.sym, dir: 1, demo, distance: 4 * e.atr }));
+    await d.checkpoint?.();
   }
 }
 
@@ -692,8 +755,19 @@ export async function fillLine(order) {
 // PC가 자다 깨는 등으로 마감 뒤 이만큼 지나 처리하면 새 진입 주문은 내지 않는다(신호만 기록). 청산은 늦어도 한다.
 export const LATE = { stockHours: 3, coinHours: 1 };
 const PAUSE_ALERT = 10 * 60_000;
-/** 장부에 다시 넣을 때 청산 결과 필드를 뗀다. */
-const unexit = ({ exit, ret, addRet, why, closeFailed, ...position }) => position;
+/** 못 판 포지션을 장부에 다시 넣는다. 청산 결과 필드는 떼고, 다음 실행 때 무조건 다시 정리하도록 pendingExit를 남긴다. */
+const unexit = ({ exit, ret, addRet, why, closeFailed, settled, pendingExit, ...position }) => ({ ...position, pendingExit: { why: pendingExit?.why ?? why, since: pendingExit?.since ?? Date.now() } });
+/** 정리가 안 끝난 청산: 주문이 실패했거나, 주문 처리가 중간에 끊겨 아직 시도하지 못했다. */
+const unsoldOf = (exits) => exits.filter((x) => x.closeFailed || !x.settled);
+/** 지난번에 못 판 포지션(pendingExit)은 이번 평가에서 보유로 나와도 청산 대상에 넣는다. closeOf: 포지션 → 지금 종가. */
+function forceExits(result, closeOf) {
+  for (const p of result.keep.filter((q) => q.pendingExit)) {
+    const exit = closeOf(p) ?? p.entry;
+    result.exits.push({ ...p, exit, ret: (p.dir ?? 1) * (exit / p.entry - 1), ...(p.added ? { addRet: exit / p.added.price - 1 } : {}), why: `${p.pendingExit.why} · 지난번에 못 판 것을 다시 정리` });
+  }
+  for (const list of ["keep", "holding", "adds"]) if (result[list]) result[list] = result[list].filter((p) => !p.pendingExit);
+  return result;
+}
 
 // ---------- 정기 현황 브리핑 ----------
 // 한국 시간 8시(미국 장 마감 주문 뒤)와 20시에 실계좌 보유·평가손익을 보낸다.
@@ -826,7 +900,7 @@ export function createScreener({ settings, loadState, saveState, broadcast, noti
     }
     const taken = preset.coin ? 0 : coinSlots(state);
     const [{ series, failed }, prices] = await Promise.all([loadAll(now), okxPrices()]);
-    const result = evaluate(series, state.positions ?? [], preset, session, taken);
+    const result = forceExits(evaluate(series, state.positions ?? [], preset, session, taken), (p) => series[p.sym]?.at(-1)?.close);
     // 지금 확인(manual)은 주문 없이 미리보기만. 주문은 자동 확인만 낸다.
     if (manual || !fresh || !state.lastDay) return { fresh: false, session, preview: formatReport({ session, result, preset, prices, taken, account: await account(config) }), failed };
 
@@ -836,17 +910,28 @@ export function createScreener({ settings, loadState, saveState, broadcast, noti
     const late = lateHours > LATE.stockHours;
     // 주문 전에 '주문 중'을 적어 둔다. 주문 뒤 저장 전에 앱이 꺼졌다 켜지면 같은 마감으로 다시 사지 않는다.
     const cut = state.ordering?.stock === session;
-    await saveState({ ...state, ordering: { ...state.ordering, stock: session } });
+    const ordering = { ...state.ordering, stock: session };
+    await saveState({ ...state, ordering });
+    // 장부: 보유 + 못 판 것 + 새 매수. all이 아니면(주문 도중 저장) 실제로 주문이 들어간 매수만 넣는다.
+    const ledger = (all) => {
+      const unsold = unsoldOf(result.exits);
+      return {
+        positions: [...result.keep, ...unsold.map(unexit), ...result.entries.filter((e) => all || e.demo).map((e) => ({ sym: e.sym, kind: e.kind, day: e.day, lastDay: e.day, entry: e.price, held: 0, ...(e.demo ? { demo: e.demo } : {}) }))],
+        history: [...(state.history ?? []), ...result.exits.filter((x) => !unsold.includes(x)).map(({ sym, kind, day, lastDay, entry, exit, ret, why }) => ({ sym, kind, day, exitDay: lastDay, entry, exit, ret, why }))].slice(-300),
+      };
+    };
+    // 주문이 성공할 때마다 장부를 저장한다. 마감 날짜(lastDay)는 그대로라, 여기서 앱이 끊기면 다음에 같은 마감을 다시 보되
+    // 주문 정보(demo)는 남아 있고 새 매수는 '주문 중' 표시(cut)로 건너뛰며 못 끝낸 매도는 pendingExit로 다시 정리한다.
+    d.checkpoint = () => Promise.resolve(saveState({ ...state, ordering, ...ledger(false) })).catch((error) => console.error("장부 중간 저장:", error?.message ?? error));
     const demo = await stockOrders(d, { exits: result.exits, entries: late || cut ? [] : result.entries, keep: result.keep, stopLines, prices })
       .then(() => d.summary(), (error) => ({ lines: [`자동매매 오류: ${error.message}`] }));
     let report = formatReport({ session, result, preset, prices, demo, taken, account: await account(config) });
     if (cut && result.entries.length && d.active) report += "\n⚠️ 이 마감의 주문 처리가 지난번에 중간에 끊겨, 중복 주문을 막으려고 새 매수는 건너뜁니다. OKX에서 확인하세요.";
     if (late && result.entries.length && d.active) report += `\n⏰ 마감 뒤 ${Math.floor(lateHours)}시간이 지나 새 매수 주문은 내지 않았습니다(신호만 기록). PC가 잠들어 있었을 수 있습니다.`;
-    const unsold = result.exits.filter((x) => x.closeFailed);
-    if (unsold.length) report += `\n⚠️ 매도 주문 실패: ${unsold.map((x) => x.sym).join(", ")}. 장부에 남겨 두고 다음 마감에 다시 정리합니다. OKX에서 확인하세요.`;
+    const unsold = unsoldOf(result.exits);
+    if (unsold.length) report += `\n⚠️ 매도 주문 실패: ${unsold.map((x) => x.sym).join(", ")}. 장부에 남겨 두고 다음 마감에 조건이 바뀌어도 다시 매도합니다. OKX에서 확인하세요.`;
     if (failed.length) report += `\n일봉을 못 받은 종목: ${failed.join(", ")}`;
-    const positions = [...result.keep, ...unsold.map(unexit), ...result.entries.map((e) => ({ sym: e.sym, kind: e.kind, day: e.day, lastDay: e.day, entry: e.price, held: 0, ...(e.demo ? { demo: e.demo } : {}) }))];
-    const history = [...(state.history ?? []), ...result.exits.filter((x) => !x.closeFailed).map(({ sym, kind, day, lastDay, entry, exit, ret, why }) => ({ sym, kind, day, exitDay: lastDay, entry, exit, ret, why }))].slice(-300);
+    const { positions, history } = ledger(true);
     const journal = journalOf(state, journalRows(d, { now, market: "stock", nameOf: (s) => STRATEGIES[s.kind].name, priceOf: (e) => prices[e.sym] ?? e.price, entries: result.entries, skipped: result.skipped, exits: result.exits, hold: late ? "늦은 신호" : cut ? "주문 끊김" : null }));
     await saveState(withGuard({ ...state, lastDay: session, lastRun: now, positions, history, journal, lastReport: report }, guard));
     await tellGuard(guard);
@@ -873,7 +958,7 @@ export function createScreener({ settings, loadState, saveState, broadcast, noti
     const { series, failed } = await loadCoins(now);
     if (!series.BTC) throw new Error("BTC 4시간봉을 받지 못했습니다");
     const shared = !preset.coin, coinPreset = preset.coin ? { ...preset, ...preset.coin } : preset;
-    const result = evaluateCoins(series, book, coinPreset.max, shared ? state.positions?.length ?? 0 : 0, coinPreset.pyramid ?? 0);
+    const result = forceExits(evaluateCoins(series, book, coinPreset.max, shared ? state.positions?.length ?? 0 : 0, coinPreset.pyramid ?? 0), (p) => series[p.sym]?.at(-1)?.close);
     const used = () => (shared ? state.positions?.length ?? 0 : 0) + result.keep.length + result.keep.filter((p) => p.added).length + result.waiting.length + result.entries.length;
     if (manual || !fresh || !book.lastBar) return { fresh: false, lastBar, preview: formatCoinReport(result, used(), preset, await account(config)), failed };
 
@@ -881,23 +966,33 @@ export function createScreener({ settings, loadState, saveState, broadcast, noti
     const lateHours = (now / 1000 - (result.last + BAR)) / 3600;
     const late = lateHours > LATE.coinHours;
     const cut = state.ordering?.coin === result.last;
-    await saveState({ ...state, ordering: { ...state.ordering, coin: result.last } });
-    const demo = await coinOrders(d, late || cut ? { ...result, entries: [] } : result).then(() => d.summary(), (error) => ({ lines: [`자동매매 오류: ${error.message}`] }));
-    const opened = result.entries.map((e) => openFromEntry(e, result.last));
-    const unsold = result.exits.filter((x) => x.closeFailed);
-    const coin = {
-      lastBar: result.last,
-      positions: [...result.keep, ...unsold.map(unexit), ...opened.filter((p) => p.cancel === undefined)],
-      pending: [...result.waiting, ...result.cancels.filter((c) => c.cancelFailed).map(({ cancelFailed, ...c }) => c), ...opened.filter((p) => p.cancel !== undefined)],
+    const ordering = { ...state.ordering, coin: result.last };
+    await saveState({ ...state, ordering });
+    // 장부: all이 아니면(주문 도중 저장) 실제로 주문이 들어간 진입만 넣는다. 못 끝낸 청산·취소는 장부에 남는다.
+    const ledger = (all) => {
+      const opened = result.entries.filter((e) => all || e.demo).map((e) => openFromEntry(e, result.last)), unsold = unsoldOf(result.exits);
+      return {
+        positions: [...result.keep, ...unsold.map(unexit), ...opened.filter((p) => p.cancel === undefined)],
+        pending: [...result.waiting, ...result.cancels.filter((c) => c.cancelFailed || !c.settled).map(({ cancelFailed, settled, ...c }) => c), ...opened.filter((p) => p.cancel !== undefined)],
+        history: [...(state.history ?? []), ...result.exits.filter((x) => !unsold.includes(x)).map((x) => ({ sym: x.sym, kind: x.kind, coin: true, day: new Date(x.opened * 1000).toISOString(), exitDay: new Date(x.lastBar * 1000).toISOString(), entry: x.entry, exit: x.exit, ret: x.ret, ...(x.added ? { addRet: x.addRet } : {}), why: x.why }))].slice(-300),
+      };
     };
+    // 주문이 성공할 때마다 장부를 저장한다(봉 시각 lastBar는 그대로). 끊기면 다음에 같은 봉을 다시 보되 주문 정보는 남아 있다.
+    d.checkpoint = () => {
+      const { history, ...rest } = ledger(false);
+      return Promise.resolve(saveState({ ...state, ordering, coin: { ...book, ...rest }, history })).catch((error) => console.error("장부 중간 저장:", error?.message ?? error));
+    };
+    const demo = await coinOrders(d, late || cut ? { ...result, entries: [], noAdds: true } : result).then(() => d.summary(), (error) => ({ lines: [`자동매매 오류: ${error.message}`] }));
+    const { history, ...rest } = ledger(true), unsold = unsoldOf(result.exits);
+    const coin = { lastBar: result.last, ...rest };
     let report = formatCoinReport(result, used(), preset, await account(config));
     if (demo) report += `\n${demo.lines.join("\n")}`;
-    if (cut && result.entries.length && d.active) report += "\n⚠️ 이 봉의 주문 처리가 지난번에 중간에 끊겨, 중복 주문을 막으려고 새 진입은 건너뜁니다. OKX에서 확인하세요.";
-    if (late && result.entries.length && d.active) report += `\n⏰ 봉 마감 뒤 ${Math.floor(lateHours)}시간이 지나 새 진입 주문은 내지 않았습니다(신호만 기록).`;
-    if (unsold.length) report += `\n⚠️ 청산 주문 실패: ${unsold.map((x) => x.sym).join(", ")}. 장부에 남겨 두고 다음 봉에 다시 봅니다. OKX에서 확인하세요.`;
+    const held = result.entries.length + result.adds.length; // 건너뛴 새 진입·불타기
+    if (cut && held && d.active) report += "\n⚠️ 이 봉의 주문 처리가 지난번에 중간에 끊겨, 중복 주문을 막으려고 새 진입·불타기는 건너뜁니다. OKX에서 확인하세요.";
+    if (late && held && d.active) report += `\n⏰ 봉 마감 뒤 ${Math.floor(lateHours)}시간이 지나 새 진입·불타기 주문은 내지 않았습니다(신호만 기록).`;
+    if (unsold.length) report += `\n⚠️ 청산 주문 실패: ${unsold.map((x) => x.sym).join(", ")}. 장부에 남겨 두고 다음 봉에 조건이 바뀌어도 다시 청산합니다. OKX에서 확인하세요.`;
     if (failed.length) report += `\n4시간봉을 못 받은 코인: ${failed.join(", ")}`;
     coin.lastReport = report;
-    const history = [...(state.history ?? []), ...result.exits.filter((x) => !x.closeFailed).map((x) => ({ sym: x.sym, kind: x.kind, coin: true, day: new Date(x.opened * 1000).toISOString(), exitDay: new Date(x.lastBar * 1000).toISOString(), entry: x.entry, exit: x.exit, ret: x.ret, ...(x.added ? { addRet: x.addRet } : {}), why: x.why }))].slice(-300);
     const journal = journalOf(state, journalRows(d, { now, market: "coin", nameOf: (s) => COIN_RULES[s.kind]?.name ?? s.kind, priceOf: (e) => e.entry, entries: result.entries, skipped: result.skipped, exits: result.exits, hold: late ? "늦은 신호" : cut ? "주문 끊김" : null }));
     await saveState(withGuard({ ...state, coin, history, journal }, guard));
     await tellGuard(guard);
