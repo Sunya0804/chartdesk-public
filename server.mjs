@@ -847,6 +847,80 @@ function announceLive(on, lines = []) {
   return screenerBroadcast("ChartDesk 실계좌", body);
 }
 
+// ---------- 텔레그램 원격 조작 ----------
+// 알림을 받는 개인 대화(chatId, 1:1 대화만)에서 온 명령만 받는다. 앱이 꺼져 있던 동안 쌓인 5분 넘은 명령은 실행하지 않는다.
+// 정리는 실수로 누르지 않게 2분 안에 /정리확인을 한 번 더 보내야 한다. 데스크톱 앱에서만 돈다.
+export const TELEGRAM_HELP = ["ChartDesk 명령", "/현황 · 지금 실계좌 자산·보유·손익", "/멈춤 · 실계좌 새 진입을 멈춤(포지션과 손절·익절은 그대로)", "/정리 · 앱이 연 실계좌 포지션을 시장가로 정리(확인 한 번 더)", "/도움 · 이 목록"].join("\n");
+const COMMANDS = { "/현황": "status", "/status": "status", "/멈춤": "stop", "/stop": "stop", "/정리": "close", "/close": "close", "/정리확인": "confirm", "/confirm": "confirm", "/도움": "help", "/help": "help", "/start": "help" };
+let closeAsked = 0;
+
+async function setLiveTrading(on) {
+  const keys = await readKeys(), config = screenerOf(keys);
+  const was = Boolean(config.liveTrading);
+  config.liveTrading = on && Boolean(config.okxTrade);
+  keys.screener = config;
+  await writeFile(keyFile, JSON.stringify(keys, null, 2), { mode: 0o600 });
+  return was;
+}
+
+/** 명령 하나를 처리하고 답할 글을 돌려준다(현황·멈춤·정리는 그 결과 알림이 따로 가므로 짧게). */
+export async function telegramCommand(text, now = Date.now()) {
+  const action = COMMANDS[String(text).trim().split(/\s+/)[0].replace(/@\w+$/, "").toLowerCase()];
+  if (action === "status") {
+    await screener.brief(now, { force: true });
+    return null;
+  }
+  if (action === "stop") {
+    const was = await setLiveTrading(false);
+    if (was) await announceLive(false, ["텔레그램 /멈춤으로 멈췄습니다. 포지션 정리는 /정리"]);
+    return was ? null : "실계좌 자동매매는 이미 꺼져 있습니다.";
+  }
+  if (action === "close") {
+    const state = await loadScreenerState();
+    const count = [...(state.positions ?? []), ...(state.coin?.positions ?? []), ...(state.coin?.pending ?? [])].filter((p) => p.demo?.acct === "live" || p.added?.demo?.acct === "live").length;
+    if (!count) return "앱이 연 실계좌 포지션이 없습니다.";
+    closeAsked = now;
+    return `앱이 연 실계좌 포지션·대기 주문 ${count}개를 시장가로 정리하고 자동매매를 멈춥니다. 맞으면 2분 안에 /정리확인 을 보내세요.`;
+  }
+  if (action === "confirm") {
+    if (!closeAsked || now - closeAsked > 2 * 60_000) return "확인할 정리 요청이 없습니다. 먼저 /정리 를 보내세요.";
+    closeAsked = 0;
+    await setLiveTrading(false);
+    const lines = await screener.stopLive({ closeAll: true });
+    await announceLive(false, ["텔레그램 /정리확인으로 정리했습니다.", ...lines]);
+    return null;
+  }
+  return TELEGRAM_HELP;
+}
+
+async function pollTelegram() {
+  let offset = 0;
+  const wait = (ms) => new Promise((done) => setTimeout(done, ms));
+  for (;;) {
+    try {
+      const notify = notifyOf(await readKeys()), tg = notify.telegram;
+      if (!tg?.token || !tg?.chatId) {
+        await wait(60_000);
+        continue;
+      }
+      const upstream = await fetch(`${TELEGRAM_BASE}/bot${tg.token}/getUpdates?timeout=50&offset=${offset}&allowed_updates=${encodeURIComponent('["message"]')}`, { signal: AbortSignal.timeout(65_000) });
+      const body = await upstream.json().catch(() => ({}));
+      if (!upstream.ok || body.ok === false) throw new Error(body.description ?? `HTTP ${upstream.status}`);
+      for (const update of body.result ?? []) {
+        offset = update.update_id + 1;
+        const message = update.message;
+        if (!message || message.chat?.type !== "private" || String(message.chat.id) !== String(tg.chatId) || typeof message.text !== "string") continue;
+        if (!message.text.startsWith("/") || Date.now() - message.date * 1000 > 5 * 60_000) continue;
+        const reply = await telegramCommand(message.text).catch((error) => `명령을 처리하지 못했습니다: ${error.message}`);
+        if (reply) await deliver("telegram", notify, reply).catch((error) => console.error("텔레그램 답장:", error?.message ?? error));
+      }
+    } catch (error) {
+      console.error("텔레그램 명령 확인:", error?.message ?? error);
+      await wait(30_000);
+    }
+  }
+}
+
 async function screenerStatus(config) {
   const state = await loadScreenerState();
   return {
@@ -1122,6 +1196,8 @@ export function startServer(options = {}) {
       server.off("error", fail);
       // 켜 둔 동안 5분마다 새로 끝난 미국장이 있는지 보고 신호를 보낸다(설정에서 켰을 때만).
       if (options.screener !== false) screener.start();
+      // 텔레그램 명령은 한 곳에서만 받아야 한다(두 곳이 받으면 명령을 서로 가로챈다). 데스크톱 앱이 켤 때만.
+      if (options.telegramCommands) pollTelegram();
       done({ port, url: `http://127.0.0.1:${port}/` });
     });
   });

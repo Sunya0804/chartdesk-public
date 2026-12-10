@@ -1,6 +1,6 @@
 // 데스크톱 앱. server.mjs를 이 프로세스 안에서 띄우고 그 주소를 창에 연다.
 // 새 버전은 GitHub Releases(Sunya0804/chartdesk-public)에서 받는다.
-import { app, BrowserWindow, dialog, ipcMain, Menu, Notification, session, shell, Tray } from "electron";
+import { app, BrowserWindow, dialog, ipcMain, Menu, Notification, powerSaveBlocker, session, shell, Tray } from "electron";
 import electronUpdater from "electron-updater";
 import { appendFile, readFile } from "node:fs/promises";
 import { join } from "node:path";
@@ -107,9 +107,19 @@ async function screenerEnabled() {
   }
 }
 
-/** 스크리너가 켜져 있으면 Windows 로그인 때 트레이로 자동 시작한다. 끄면 자동 시작도 뺀다. 개발 실행에서는 건드리지 않는다. */
+/**
+ * 스크리너가 켜져 있으면 Windows 로그인 때 트레이로 자동 시작하고(개발 실행 제외), PC가 저절로 잠들지 않게 한다.
+ * 절전 막기는 가만히 두면 잠드는 것만 막는다. 노트북 뚜껑을 닫거나 직접 재우는 것은 막지 못한다.
+ */
+let sleepBlocker = null;
 async function syncLoginItem() {
-  if (app.isPackaged) app.setLoginItemSettings({ openAtLogin: await screenerEnabled(), args: ["--hidden"] });
+  const on = await screenerEnabled();
+  if (app.isPackaged) app.setLoginItemSettings({ openAtLogin: on, args: ["--hidden"] });
+  if (on && sleepBlocker === null) sleepBlocker = powerSaveBlocker.start("prevent-app-suspension");
+  else if (!on && sleepBlocker !== null) {
+    powerSaveBlocker.stop(sleepBlocker);
+    sleepBlocker = null;
+  }
 }
 
 /** 창을 닫을 때: 켜진 알림이 있거나 스크리너가 켜져 있으면 트레이로 숨기고, 없으면 끈다. */
@@ -248,6 +258,7 @@ if (!app.requestSingleInstanceLock()) {
         // 주식선물 스크리너 신호를 윈도우 알림으로도 띄운다.
         notifyLocal: (title, body) => Notification.isSupported() && new Notification({ title, body }).show(),
         renderImage: (svg) => svgToPng(BrowserWindow, svg),
+        telegramCommands: true,
       }));
     } catch (error) {
       dialog.showErrorBox("ChartDesk를 시작하지 못했습니다", `포트 ${PORT}을 쓸 수 없습니다. 다른 프로그램이 쓰고 있는지 확인하세요.\n\n${error?.message ?? error}`);

@@ -465,3 +465,10 @@ test('알림 글은 줄 경계에서 나눠 모두 보낸다', async () => {
 	assert.equal(parts.join('\n'), text);
 	assert.deepEqual(chunks('a'.repeat(9000), 4000).map((p) => p.length), [4000, 4000, 1000]);
 });
+
+test('텔레그램 명령: 모르는 명령은 도움말, 정리는 확인을 한 번 더 받아야 실행한다', async () => {
+	const { telegramCommand, TELEGRAM_HELP } = await import('../server.mjs');
+	assert.equal(await telegramCommand('/도움'), TELEGRAM_HELP);
+	assert.equal(await telegramCommand('/아무거나'), TELEGRAM_HELP);
+	assert.match(await telegramCommand('/정리확인'), /먼저 \/정리/); // 정리 요청 없이 확인만 오면 아무것도 하지 않는다
+});

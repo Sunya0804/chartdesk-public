@@ -591,6 +591,7 @@ export async function fillLine(order) {
 // ---------- 늦은 신호 ----------
 // PC가 자다 깨는 등으로 마감 뒤 이만큼 지나 처리하면 새 진입 주문은 내지 않는다(신호만 기록). 청산은 늦어도 한다.
 export const LATE = { stockHours: 3, coinHours: 1 };
+const PAUSE_ALERT = 10 * 60_000;
 /** 장부에 다시 넣을 때 청산 결과 필드를 뗀다. */
 const unexit = ({ exit, ret, addRet, why, closeFailed, ...position }) => position;
 
@@ -709,9 +710,13 @@ export function createScreener({ settings, loadState, saveState, broadcast, noti
     const stopLines = Object.fromEntries(result.holding.filter((h) => h.stopLine).map((h) => [h.sym, h.stopLine]));
     const lateHours = (now / 1000 - (spy.at(-1).time + 6.5 * 3600)) / 3600; // 일봉 시각은 09:30 개장, 정규장은 6시간 30분
     const late = lateHours > LATE.stockHours;
-    const demo = await stockOrders(d, { exits: result.exits, entries: late ? [] : result.entries, keep: result.keep, stopLines, prices })
+    // 주문 전에 '주문 중'을 적어 둔다. 주문 뒤 저장 전에 앱이 꺼졌다 켜지면 같은 마감으로 다시 사지 않는다.
+    const cut = state.ordering?.stock === session;
+    await saveState({ ...state, ordering: { ...state.ordering, stock: session } });
+    const demo = await stockOrders(d, { exits: result.exits, entries: late || cut ? [] : result.entries, keep: result.keep, stopLines, prices })
       .then(() => d.summary(), (error) => ({ lines: [`자동매매 오류: ${error.message}`] }));
     let report = formatReport({ session, result, preset, prices, demo, taken, account: await account(config) });
+    if (cut && result.entries.length && d.active) report += "\n⚠️ 이 마감의 주문 처리가 지난번에 중간에 끊겨, 중복 주문을 막으려고 새 매수는 건너뜁니다. OKX에서 확인하세요.";
     if (late && result.entries.length && d.active) report += `\n⏰ 마감 뒤 ${Math.floor(lateHours)}시간이 지나 새 매수 주문은 내지 않았습니다(신호만 기록). PC가 잠들어 있었을 수 있습니다.`;
     const unsold = result.exits.filter((x) => x.closeFailed);
     if (unsold.length) report += `\n⚠️ 매도 주문 실패: ${unsold.map((x) => x.sym).join(", ")}. 장부에 남겨 두고 다음 마감에 다시 정리합니다. OKX에서 확인하세요.`;
@@ -749,7 +754,9 @@ export function createScreener({ settings, loadState, saveState, broadcast, noti
     const d = desk(config, coinPreset);
     const lateHours = (now / 1000 - (result.last + BAR)) / 3600;
     const late = lateHours > LATE.coinHours;
-    const demo = await coinOrders(d, late ? { ...result, entries: [] } : result).then(() => d.summary(), (error) => ({ lines: [`자동매매 오류: ${error.message}`] }));
+    const cut = state.ordering?.coin === result.last;
+    await saveState({ ...state, ordering: { ...state.ordering, coin: result.last } });
+    const demo = await coinOrders(d, late || cut ? { ...result, entries: [] } : result).then(() => d.summary(), (error) => ({ lines: [`자동매매 오류: ${error.message}`] }));
     const opened = result.entries.map((e) => openFromEntry(e, result.last));
     const unsold = result.exits.filter((x) => x.closeFailed);
     const coin = {
@@ -759,6 +766,7 @@ export function createScreener({ settings, loadState, saveState, broadcast, noti
     };
     let report = formatCoinReport(result, used(), preset, await account(config));
     if (demo) report += `\n${demo.lines.join("\n")}`;
+    if (cut && result.entries.length && d.active) report += "\n⚠️ 이 봉의 주문 처리가 지난번에 중간에 끊겨, 중복 주문을 막으려고 새 진입은 건너뜁니다. OKX에서 확인하세요.";
     if (late && result.entries.length && d.active) report += `\n⏰ 봉 마감 뒤 ${Math.floor(lateHours)}시간이 지나 새 진입 주문은 내지 않았습니다(신호만 기록).`;
     if (unsold.length) report += `\n⚠️ 청산 주문 실패: ${unsold.map((x) => x.sym).join(", ")}. 장부에 남겨 두고 다음 봉에 다시 봅니다. OKX에서 확인하세요.`;
     if (failed.length) report += `\n4시간봉을 못 받은 코인: ${failed.join(", ")}`;
@@ -826,11 +834,12 @@ export function createScreener({ settings, loadState, saveState, broadcast, noti
   }
 
   /** 정해진 시각마다 실계좌 현황을 한 번 보낸다. 거래 키가 없으면 보내지 않는다. */
-  async function brief(now = Date.now()) {
+  /** force: 텔레그램 /현황처럼 시각과 상관없이 지금 보낸다(보낸 칸 기록은 건드리지 않음). */
+  async function brief(now = Date.now(), { force = false } = {}) {
     const slot = briefSlot(now), state = await loadState();
-    if (!slot || state.briefed === slot) return;
+    if (!force && (!slot || state.briefed === slot)) return;
     const config = await settings(), creds = liveCreds(config.okxTrade);
-    if (!creds) return;
+    if (!creds) return force ? broadcast("ChartDesk 실계좌 현황", "실계좌 거래 키가 연결돼 있지 않습니다.") : undefined;
     const account = await readAccount(creds, now);
     const labels = {}, paper = [];
     for (const p of state.positions ?? []) {
@@ -850,8 +859,8 @@ export function createScreener({ settings, loadState, saveState, broadcast, noti
     if (onlyLedger.length) lines.push(`· 장부에만 있음: ${onlyLedger.join(", ")} (거래소 손절·익절로 이미 정리됐을 수 있음)`);
     if (onlyExchange.length) lines.push(`· 거래소에만 있음: ${onlyExchange.join(", ")} (직접 매매했거나 앱이 모르는 포지션)`);
     if (!config.enabled && ledger.size) lines.push("⚠️ 스크리너가 꺼져 있어 신호 청산(IBS 5일 정리 등)을 하지 않습니다. 거래소에 걸린 손절·익절만 작동합니다.");
-    await saveState({ ...(await loadState()), briefed: slot });
-    await broadcast(`ChartDesk 실계좌 현황 · ${slot.slice(5).replace("-", "/")}${config.liveTrading ? "" : " (자동매매 꺼짐)"}`, lines.join("\n"));
+    if (!force) await saveState({ ...(await loadState()), briefed: slot });
+    await broadcast(`ChartDesk 실계좌 현황 · ${force ? "지금" : slot.slice(5).replace("-", "/")}${config.liveTrading ? "" : " (자동매매 꺼짐)"}`, lines.join("\n"));
   }
 
   /** 실계좌 자동매매를 멈출 때 closeAll이면 실계좌로 연 우리 포지션을 시장가로 정리하고 대기 지정가를 지운다. */
@@ -879,9 +888,16 @@ export function createScreener({ settings, loadState, saveState, broadcast, noti
   });
 
   let lastStockCheck = 0;
+  // 1분마다 도는 확인이 오래 끊겼으면(PC 절전·종료 등) 한 번 알린다. 텔레그램이 조용한 이유를 구분할 수 있게.
+  let lastTick = 0;
   async function tick() {
+    const now = Date.now(), gap = lastTick ? now - lastTick : 0;
+    lastTick = now;
     try {
       const config = await settings();
+      if (gap > PAUSE_ALERT && (config.enabled || config.okxTrade)) {
+        broadcast("ChartDesk 다시 깨어남", `⏸ 앱이 약 ${Math.round(gap / 60_000)}분 동안 멈춰 있었습니다(PC 절전·종료 등). 그동안의 신호는 늦은 신호 규칙(주식 3시간·코인 1시간이 지나면 새로 사지 않음)대로 처리합니다. 거래소에 걸린 손절·익절은 그동안에도 작동했습니다.`).catch(() => {});
+      }
       if (!config.enabled) {
         // 스크리너를 꺼도 실계좌에 남은 포지션의 체결 알림과 브리핑은 계속한다.
         if (config.okxTrade) {
