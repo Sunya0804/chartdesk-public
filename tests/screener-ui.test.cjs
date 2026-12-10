@@ -508,7 +508,7 @@ test('낙폭 차단 경고와 신호 처리 내역을 표시하고, 필드가 �
 	app.state.breaker = { limit: 0.25, peak: 1000, equity: 700, drawdown: 0.3, warned: true, tripped: true, trippedAt: 1 };
 	app.state.journal = [{ time: Date.parse('2026-12-10T01:00:00Z'), market: 'coin', sym: 'BTC', strategy: 'ibs', action: 'entry', result: 'skipped', reason: '자리 없음', acct: 'live' }];
 	await tick();
-	named(app.box, '고점 대비 −30% (한도 −25%)');
+	find(app.box, n => /^자산 700(\.00)? USDT · 고점 대비 −30% \(한도 −25%\)$/.test(n.textContent));
 	const alert = find(app.box, n => n.role === 'alert');
 	assert.equal(alert.hidden, false);
 	const row = find(app.box, n => n.tag === 'li' && /BTC/.test(n.textContent));
@@ -521,4 +521,90 @@ test('낙폭 차단 경고와 신호 처리 내역을 표시하고, 필드가 �
 	empty.state.journal = [];
 	await tick();
 	named(empty.box, '아직 기록 없음');
+});
+
+test('현황에 상태 줄·성과·보유 표·내역 5줄·주간 보고를 표시하고, 필드가 없으면 그 줄만 숨긴다', async () => {
+	const old = setup();
+	await tick();
+	for (const text of ['보유 없음', '주간 보고 보기', '설정 완료']) assert.equal(all(old.box, n => n.textContent.includes(text)).length, 0);
+	assert.equal(all(old.box, n => n.tag === 'table' || n.className === 'screener-perf' || n.className === 'screener-checklist').length, 0);
+	assert.equal(find(old.box, n => n.className === 'screener-settings').open, true);
+
+	const app = setup({ tradeConnected: true, liveTrading: true });
+	Object.assign(app.state, {
+		enabled: true, lastTick: Date.now() - 60500, nextStock: Date.parse('2026-12-11T21:05:00Z'), nextCoinBar: Date.parse('2026-12-11T04:00:00Z'),
+		holdings: [
+			{ sym: 'PLTR', market: 'stock', strategy: 'ibs', acct: 'live', entry: 180, mark: 184.5, pnlPct: 2.5, upl: 1.2, stop: 171, since: 1 },
+			{ sym: 'BTC', market: 'coin', strategy: 'ictLong', acct: 'demo', entry: 90000, mark: 89000, pnlPct: -1.11, upl: -3.4, stop: null },
+		],
+		perf: { today: 1.5, week: -3.25, total: null, trades: 20, winRate: 0.55, dailyLossLeft: 27.4 },
+		journal: Array.from({ length: 7 }, (_, i) => ({ time: 1, sym: `J${ i }`, strategy: 'ibs', action: 'entry', result: 'ordered' })),
+		weeklyText: '지난 7일 확정 +3 USDT', checks: { telegram: true, tradeKey: true, screener: true, live: true },
+	});
+	await tick();
+	const view = find(app.box, n => n.className === 'screener-overview');
+	assert.match(view.children[0].textContent, /^마지막 확인 \d\d:\d\d \(1분 전\) · 다음 주식 06:05 · 다음 코인 봉 13:00$/);
+	assert.equal(all(view, n => n.role === 'alert' && !n.hidden).length, 0);
+	const perf = find(view, n => n.className === 'screener-perf');
+	assert.deepEqual(perf.children.map(n => [n.textContent, n.className ?? '']), [['오늘 +1.50 USDT', 'up'], ['7일 -3.25 USDT', 'down'],
+		['승률 55% (20건)', ''], ['하루 손실 한도까지 27.40 USDT', '']]);
+	named(view, '보유 (2)');
+	const rows = all(view, n => n.tag === 'tr').slice(1).map(row => all(row, n => n.textContent).map(n => [n.textContent, n.className ?? '']));
+	assert.deepEqual(rows[0], [['PLTR', ''], ['IBS 눌림', ''], ['180 → 184.50 ', ''], ['(+2.50%)', 'up'], ['+1.20', 'up'], ['171', ''], ['실계좌', 'connection-state connected']]);
+	assert.deepEqual(rows[1].slice(3), [['(-1.11%)', 'down'], ['-3.40', 'down'], ['–', ''], ['모의', 'connection-state']]);
+	assert.equal(all(app.box, n => /보유\(전략 장부\)/.test(n.textContent)).length, 0);
+	const lists = all(view, n => n.tag === 'ul');
+	assert.deepEqual(lists.map(n => n.children.length), [5, 2]);
+	named(view, '전체 보기 (7)');
+	assert.equal(find(view, n => n.tag === 'pre').textContent, '지난 7일 확정 +3 USDT');
+	const list = find(app.box, n => n.className === 'screener-checklist');
+	assert.equal(list.open, false);
+	assert.equal(list.children[0].textContent, '처음 설정 완료 (5/5)');
+	assert.equal(find(app.box, n => n.className === 'screener-settings').open, false);
+	assert.equal(find(okxCard(app.box, '실계좌 · 읽기 전용'), n => n.tag === 'details').open, false);
+
+	const stale = setup();
+	Object.assign(stale.state, { enabled: true, lastTick: Date.now() - 7 * 60000, holdings: [], perf: { today: null, week: null, total: null, trades: 0, winRate: null, dailyLossLeft: null } });
+	await tick();
+	assert.equal(find(stale.box, n => n.role === 'alert' && /멈춰/.test(n.textContent)).textContent, '7분째 확인이 멈춰 있습니다. 앱이 켜져 있는지 확인하세요.');
+	named(stale.box, '보유 없음');
+	assert.equal(all(stale.box, n => n.className === 'screener-perf').length, 0);
+	assert.equal(find(okxCard(stale.box, '실계좌 · 읽기 전용'), n => n.tag === 'details').open, true);
+});
+
+test('처음 설정 체크리스트는 남은 단계를 펼쳐 보이고, 알림이 없으면 실계좌 확인 창에서 경고한다', async () => {
+	const prompts = [];
+	const app = setup({ tradeConnected: true, confirm: prompt => { prompts.push(prompt); return false; } });
+	app.state.checks = { telegram: false, tradeKey: true, screener: false, live: false };
+	await tick();
+	const list = find(app.box, n => n.className === 'screener-checklist');
+	assert.equal(list.open, true);
+	assert.equal(list.children[0].textContent, '처음 설정 2/5');
+	assert.deepEqual(all(list, n => n.tag === 'li').map(n => n.textContent), ['① 텔레그램 연결 — 아직', '② 거래 키 — 완료',
+		'③ 운용 방식·배수 — 완료', '④ 스크리너 켜기 — 아직', '⑤ 실계좌 켜기 — 아직']);
+	assert.equal(find(app.box, n => n.className === 'screener-settings').open, true);
+	const live = toggle(app.box, '실계좌 자동매매');
+	live.checked = true;
+	await live.emit('change');
+	assert.match(prompts[0], /\n⚠ 알림이 연결돼 있지 않아 체결·경고를 못 받습니다\.\n켤까요\?$/);
+});
+
+test('PC 꺼짐 알림 주소는 https만 저장하고 비우면 지운다', async () => {
+	const app = setup();
+	app.state.healthcheckUrl = 'https://hc-ping.com/old';
+	await tick();
+	const ping = input(app.box, 'PC 꺼짐 알림 주소');
+	assert.equal(ping.value, 'https://hc-ping.com/old');
+	const save = named(find(app.box, n => n.children?.includes(ping)), '저장');
+	ping.value = 'http://hc-ping.com/abc';
+	await save.emit('click');
+	named(app.box, 'PC 꺼짐 알림 주소는 https:// 로 시작해야 합니다.');
+	assert.deepEqual(app.calls.map(c => c.route), ['status']);
+	ping.value = ' https://hc-ping.com/abc ';
+	await save.emit('click');
+	assert.deepEqual(app.calls.at(-1).body, { healthcheckUrl: 'https://hc-ping.com/abc' });
+	assert.equal(ping.value, 'https://hc-ping.com/abc');
+	ping.value = '';
+	await save.emit('click');
+	assert.deepEqual(app.calls.at(-1).body, { healthcheckUrl: null });
 });

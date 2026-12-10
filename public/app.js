@@ -4545,18 +4545,17 @@
 			rows.length ? el('ul', {}, ...rows) : el('p', { class: 'hint', text: '없음' }));
 		const recent = state.history.slice(-50).reverse();
 		return [
-			group('주식 보유(전략 장부)', state.positions.map(p => item(p,
+			...(Array.isArray(state.holdings) ? [] : [group('주식 보유(전략 장부)', state.positions.map(p => item(p,
 				`${ p.day } 진입 · 진입가 ${ formatPrice(p.entry) } · ${ p.held }거래일 보유`, accountBadge(p)))),
 			group('코인 보유(전략 장부)', coin.positions.map(p => item(p, [
 				p.dir < 0 ? '숏' : '롱', `진입가 ${ formatPrice(p.entry) }`, `손절 ${ formatPrice(p.stop) }`,
 				...(p.tp == null ? [] : [`익절 ${ formatPrice(p.tp) }`]), `${ p.held }봉 보유`,
-			].join(' · '), accountBadge(p)))),
+			].join(' · '), accountBadge(p))))]),
 			group('코인 대기', coin.pending.map(p => item(p,
 				`지정가 ${ formatPrice(p.entry) } · 손절 ${ formatPrice(p.stop) } · 취소선 ${ formatPrice(p.cancel) } · ${ p.waited }봉 대기`))),
 			group('최근 기록', recent.map(p => item(p,
 				`${ p.coin ? '코인' : '주식' } · ${ p.exitDay } 청산 · ${ formatPrice(p.entry) } → ${ formatPrice(p.exit) } · ${ p.why }`,
 				el('span', { class: p.ret > 0 ? 'up' : p.ret < 0 ? 'down' : '', text: formatPercent(p.ret * 100) })))),
-			...(Array.isArray(state.journal) ? [screenerJournal(state.journal, strategies)] : []),
 			el('details', {}, el('summary', { text: '마지막 보고서' }),
 				...screenerReports(state.lastReport, coin.lastReport)),
 		];
@@ -4575,8 +4574,79 @@
 			return el('li', { text: [time, row.sym, strategy, actions[row.action], results[row.result],
 				row.reason, accounts[row.acct]].filter(Boolean).join(' · ') });
 		});
-		return el('details', {}, el('summary', { text: '신호 처리 내역' }), entries.length
-			? el('ul', {}, ...entries) : el('p', { class: 'hint', text: '아직 기록 없음' }));
+		return [el('b', { text: '신호 처리 내역' }), entries.length
+			? el('ul', {}, ...entries.slice(0, 5)) : el('p', { class: 'hint', text: '아직 기록 없음' }),
+			...(entries.length > 5 ? [el('details', {}, el('summary', { text: `전체 보기 (${ entries.length })` }),
+				el('ul', {}, ...entries.slice(5)))] : [])];
+	}
+
+	// 서버가 아직 보내지 않는 필드는 그 줄만 숨긴다.
+	function screenerOverview(state) {
+		const clock = ms => new Date(ms).toLocaleString('ko-KR', { timeZone: 'Asia/Seoul', hour: '2-digit', minute: '2-digit', hourCycle: 'h23' });
+		const signed = value => `${ value > 0 ? '+' : '' }${ formatPrice(value, 2) }`;
+		const tone = value => value > 0 ? 'up' : value < 0 ? 'down' : '';
+		const ago = Number.isFinite(state.lastTick) ? Math.max(0, Math.floor((Date.now() - state.lastTick) / 60000)) : null;
+		const times = [
+			ago == null ? null : `마지막 확인 ${ clock(state.lastTick) } (${ ago ? `${ ago }분 전` : '방금' })`,
+			Number.isFinite(state.nextStock) ? `다음 주식 ${ clock(state.nextStock) }` : null,
+			Number.isFinite(state.nextCoinBar) ? `다음 코인 봉 ${ clock(state.nextCoinBar) }` : null,
+		].filter(Boolean);
+		const status = times.length ? [el('p', { class: 'hint', text: times.join(' · ') })] : [];
+		if (state.enabled && ago > 5) {
+			status.push(el('p', { class: 'down', role: 'alert', text: `${ ago }분째 확인이 멈춰 있습니다. 앱이 켜져 있는지 확인하세요.` }));
+		}
+
+		const rest = [];
+		const perf = state.perf;
+		if (perf) {
+			const parts = [['오늘', perf.today], ['7일', perf.week], ['누적', perf.total]].filter(([, value]) => Number.isFinite(value))
+				.map(([label, value]) => el('span', { class: tone(value), text: `${ label } ${ signed(value) } USDT` }));
+			if (Number.isFinite(perf.winRate)) {
+				const trades = Number.isFinite(perf.trades) ? ` (${ perf.trades }건)` : '';
+				parts.push(el('span', { text: `승률 ${ Math.round(perf.winRate * 100) }%${ trades }` }));
+			}
+			if (Number.isFinite(perf.dailyLossLeft)) {
+				parts.push(el('span', { text: `하루 손실 한도까지 ${ formatPrice(perf.dailyLossLeft, 2) } USDT` }));
+			}
+			if (parts.length) rest.push(el('p', { class: 'screener-perf', 'aria-label': '확정 손익' }, ...parts));
+		}
+		if (Array.isArray(state.holdings)) {
+			const price = value => Number.isFinite(value) ? formatPrice(value) : '–';
+			const rows = state.holdings.filter(Boolean).map(h => el('tr', {},
+				el('td', {}, el('b', { text: h.sym })),
+				el('td', { text: state.strategies?.[h.strategy]?.name ?? coinStrategyNames[h.strategy] ?? h.strategy ?? '' }),
+				el('td', {}, el('span', { text: `${ price(h.entry) } → ${ price(h.mark) } ` }),
+					...(Number.isFinite(h.pnlPct) ? [el('span', { class: tone(h.pnlPct), text: `(${ formatPercent(h.pnlPct) })` })] : [])),
+				Number.isFinite(h.upl) ? el('td', { class: tone(h.upl), text: signed(h.upl) }) : el('td', { text: '–' }),
+				el('td', { text: price(h.stop) }),
+				el('td', {}, el('span', {
+					class: h.acct === 'live' ? 'connection-state connected' : 'connection-state',
+					text: h.acct === 'live' ? '실계좌' : h.acct === 'demo' ? '모의' : '신호만',
+				}))));
+			rest.push(el('b', { text: `보유 (${ rows.length })` }), rows.length
+				? el('div', { class: 'bt-table' }, el('table', {},
+					el('thead', {}, el('tr', {}, ...['종목', '전략', '진입가 → 현재가', '손익 USDT', '손절가', '계좌'].map(text => el('th', { scope: 'col', text })))),
+					el('tbody', {}, ...rows)))
+				: el('p', { class: 'hint', text: '보유 없음' }));
+		}
+		if (Array.isArray(state.journal)) rest.push(...screenerJournal(state.journal, state.strategies));
+		if (state.weeklyText) {
+			rest.push(el('details', { class: 'screener-report' }, el('summary', { text: '주간 보고 보기' }), el('pre', { text: state.weeklyText })));
+		}
+		return { status, rest };
+	}
+
+	function screenerChecklist(state) {
+		const checks = state.checks;
+		if (!checks) return null;
+		const steps = [['① 텔레그램 연결', checks.telegram], ['② 거래 키', checks.tradeKey],
+			['③ 운용 방식·배수', state.preset != null && state.exposure != null], ['④ 스크리너 켜기', checks.screener], ['⑤ 실계좌 켜기', checks.live]];
+		const done = steps.filter(([, ok]) => ok).length;
+		const list = el('details', { class: 'screener-checklist' },
+			el('summary', { text: done === steps.length ? `처음 설정 완료 (${ done }/${ done })` : `처음 설정 ${ done }/${ steps.length }` }),
+			el('ul', {}, ...steps.map(([label, ok]) => el('li', { class: ok ? 'done' : '', text: `${ label } — ${ ok ? '완료' : '아직' }` }))));
+		list.open = done < steps.length;
+		return list;
 	}
 
 	function screenerReports(stocks, coins) {
@@ -4599,6 +4669,11 @@
 		const account = el('div', { class: 'hint' });
 		const results = el('div', {});
 		const book = el('div', { class: 'screener-book' });
+		const overview = el('div', { class: 'screener-overview' });
+		const checklist = el('div', {});
+		const settings = el('details', { class: 'screener-settings' }, el('summary', { text: '설정' }));
+		const readFold = el('details', {}, el('summary', { text: '자세히' }));
+		const ping = el('input', { type: 'url', placeholder: 'https://hc-ping.com/…', 'aria-label': 'PC 꺼짐 알림 주소', autocomplete: 'off', spellcheck: 'false' });
 		const enabled = el('input', { type: 'checkbox' });
 		const demo = el('input', { type: 'checkbox' });
 		const modes = el('div', { class: 'screener-modes', role: 'group', 'aria-label': '운용 방식' });
@@ -4834,7 +4909,7 @@
 			const breaker = state.breaker;
 			breakerLine.hidden = !Number.isFinite(breaker?.drawdown) || !Number.isFinite(breaker?.limit);
 			breakerLine.textContent = breakerLine.hidden ? '' :
-				`고점 대비 −${ percent(Math.abs(breaker.drawdown)) }% (한도 −${ percent(Math.abs(breaker.limit)) }%)`;
+				`${ Number.isFinite(breaker.equity) ? `자산 ${ formatPrice(breaker.equity, 2) } USDT · ` : '' }고점 대비 −${ percent(Math.abs(breaker.drawdown)) }% (한도 −${ percent(Math.abs(breaker.limit)) }%)`;
 			breakerAlert.hidden = !breaker?.tripped;
 			tradeLimits.textContent = `켜면 새 신호부터 모의 대신 실계좌로, 운용 방식의 비중 그대로 주문합니다. 안전장치: 1회 최대 자산의 ${ percent(maxEntry) }%, 하루 확정 손실이 자산의 ${ percent(dailyLoss) }%면 그날 새 진입을 멈춥니다.`;
 		}
@@ -4861,6 +4936,10 @@
 			if (!radios.length) addModes(state.presets);
 			if (!exposureRadios.length) addExposures(state.exposures);
 			drawSettings();
+			const { status, rest } = screenerOverview(state);
+			overview.replaceChildren(...status, breakerLine, breakerAlert, ...rest);
+			const list = screenerChecklist(state);
+			checklist.replaceChildren(...(list ? [list] : []));
 			book.replaceChildren(...screenerBook(state));
 		}
 
@@ -4879,6 +4958,11 @@
 				return loadReadAccount();
 			}
 			showState(status);
+			// 처음 설정을 마친 뒤에는 현황이 먼저 보이게 설정을 접어 둔다.
+			settings.open = checklist.children[0]?.open ?? true;
+			// 거래 키가 있으면 현황이 같은 계좌를 보여 주므로 읽기 전용 카드는 접어 둔다.
+			readFold.open = !status.okxTrade?.connected;
+			ping.value = status.healthcheckUrl ?? '';
 			loadPreview();
 			loadAccount();
 			loadReadAccount();
@@ -4920,6 +5004,7 @@
 					loadAccount();
 				}
 				if (body.okxTrade) tradeKeys.forEach(input => { input.value = ''; });
+				if ('healthcheckUrl' in body) ping.value = state.healthcheckUrl ?? '';
 				message.textContent = '저장했습니다.';
 			});
 		}
@@ -4945,7 +5030,8 @@
 				return;
 			}
 			const { maxEntry, dailyLoss } = state.liveLimits;
-			if (!confirm(`OKX 실계좌로 실제 주문을 넣습니다.\n운용 방식 비중 그대로 주문하고, 1회 최대 자산의 ${ percent(maxEntry) }%, 하루 확정 손실이 자산의 ${ percent(dailyLoss) }%면 그날 새 진입을 멈춥니다.${ amount ? `\n${ amount }` : '' }\n켤까요?`)) {
+			const silent = state.checks?.telegram === false ? '\n⚠ 알림이 연결돼 있지 않아 체결·경고를 못 받습니다.' : '';
+			if (!confirm(`OKX 실계좌로 실제 주문을 넣습니다.\n운용 방식 비중 그대로 주문하고, 1회 최대 자산의 ${ percent(maxEntry) }%, 하루 확정 손실이 자산의 ${ percent(dailyLoss) }%면 그날 새 진입을 멈춥니다.${ amount ? `\n${ amount }` : '' }${ silent }\n켤까요?`)) {
 				live.checked = false;
 				return;
 			}
@@ -4968,16 +5054,27 @@
 				keyForm, savedKey, field('모의 자동매매', demo), account,
 				el('p', { class: 'hint', text: '코인은 ICT 롱(20종)과 ㄴ자(8종)만 자동매매하고, 과매도·꼬리·ICT 숏은 참고 알림만 보냅니다.' })),
 			el('section', { class: 'okx-card' }, serviceHeading('실계좌 · 읽기 전용 (알림에 금액 표시용)', readBadge),
-				el('p', { class: 'hint', text: '알림에 금액을 표시하는 데 씁니다' }),
-				readForm, readStatus, el('div', { class: 'sync-row' }, disconnect)),
+				readFold),
 			el('section', { class: 'okx-card' }, serviceHeading('실계좌 자동매매 (거래 키)', tradeBadge),
 				el('p', { class: 'hint', text: '실계좌 자동매매에 씁니다. OKX에서 읽기·거래 권한만 체크하세요. 출금 권한이 있는 키는 거절됩니다.' }),
 				tradeForm, tradeSaved, field('실계좌 자동매매', live), stopButtons, tradeLimits,
 				el('p', { class: 'hint', text: '이미 연 포지션의 손절·청산은 그 포지션을 연 계좌에서 계속합니다.' })),
+			el('b', { text: 'PC 꺼짐 알림 (선택)' }),
+			el('p', { class: 'hint', text: 'healthchecks.io에서 받은 무료 핑 주소를 넣으면, 이 PC가 꺼지거나 앱이 멈춰 신호가 끊겼을 때 그 서비스가 메일 등으로 알려 줍니다.' }),
+			el('div', { class: 'sync-row' }, ping, button('저장', () => {
+				const url = ping.value.trim();
+				if (url && !url.startsWith('https://')) {
+					message.textContent = 'PC 꺼짐 알림 주소는 https:// 로 시작해야 합니다.';
+					return;
+				}
+				return save({ healthcheckUrl: url || null });
+			})),
 			el('div', { class: 'sync-row' }, run));
-		box.append(el('p', { class: 'title', text: '주식·코인 스크리너' }), summary, breakerLine, breakerAlert,
-			el('p', { class: 'hint', text: '이 PC에서 ChartDesk가 켜져 있는 동안 미국장 마감 5분 뒤와 코인 4시간봉 마감마다 신호를 확인하고, 1분마다 코인 가격을 감시해 텔레그램·디스코드·윈도우로 알립니다. 실계좌 자동매매를 켜면 OKX 실계좌로 주문합니다(출금 권한 없는 키만). 스크리너를 켜 두면 Windows 로그인 때 트레이로 자동 시작합니다.' }),
-			controls, message, results, book);
+		readFold.append(el('p', { class: 'hint', text: '알림에 금액을 표시하는 데 씁니다' }),
+			readForm, readStatus, el('div', { class: 'sync-row' }, disconnect));
+		settings.append(el('p', { class: 'hint', text: '이 PC에서 ChartDesk가 켜져 있는 동안 미국장 마감 5분 뒤와 코인 4시간봉 마감마다 신호를 확인하고, 1분마다 코인 가격을 감시해 텔레그램·디스코드·윈도우로 알립니다. 실계좌 자동매매를 켜면 OKX 실계좌로 주문합니다(출금 권한 없는 키만). 스크리너를 켜 두면 Windows 로그인 때 트레이로 자동 시작합니다.' }),
+			controls);
+		box.append(el('p', { class: 'title', text: '주식·코인 스크리너' }), summary, overview, checklist, settings, message, results, book);
 		Promise.resolve(screenerPending).catch(() => {}).then(loadStatus).catch(error => {
 			box.hidden = false;
 			controls.hidden = true;

@@ -921,6 +921,16 @@ input[type="color"]::-webkit-color-swatch { border: 0; border-radius: 3px; }
 .screener-book li { padding: 4px 2px; }
 .screener-book li > span { margin-left: 6px; }
 .screener .hint, .screener-report pre { overflow-wrap: anywhere; }
+.screener summary { cursor: pointer; }
+.screener-overview > b { display: block; margin: 14px 0 4px; }
+.screener-overview > p { margin: 6px 0; }
+.screener-perf { display: flex; flex-wrap: wrap; gap: 2px 14px; font-variant-numeric: tabular-nums; }
+.screener-overview ul, .screener-checklist ul { margin: 4px 0; padding: 0; list-style: none; font-size: 12px; }
+.screener-overview li, .screener-checklist li { padding: 3px 2px; overflow-wrap: anywhere; }
+.screener-checklist li.done { color: var(--muted); }
+.screener-checklist, .screener-settings { margin-top: 10px; padding: 8px 0 0; border-top: 1px solid var(--border); }
+.screener-checklist > summary, .screener-settings > summary { font-weight: 600; }
+.screener-settings input[type="url"] { flex: 1; min-width: 0; }
 .screener-report { margin: 6px 0; }
 .screener-report pre { margin: 3px 0; padding: 6px; border-radius: var(--radius); background: var(--panel-2); white-space: pre-wrap; font: inherit; font-size: 12px; }
 .toast.sync-ask { border-left-color: var(--accent); }
