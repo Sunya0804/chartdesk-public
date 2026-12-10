@@ -22,6 +22,7 @@ let tray = null;
 let quitting = false;
 let toldAboutTray = false;
 let announceStop = null;
+let announceUpdate = null;
 let updating = false;
 let sessionEnding = false;
 // Windows 로그인 때 자동으로 켜진 경우(--hidden): 창을 띄우지 않고 트레이에서 스크리너만 돌린다.
@@ -207,6 +208,8 @@ function watchUpdates() {
   autoUpdater.on("error", (error) => setStatus(`업데이트 오류: ${error?.message ?? error}`));
   autoUpdater.on("update-downloaded", async (info) => {
     setStatus(`새 버전 ${info.version} 준비됨. 앱을 다시 켜면 적용됩니다`);
+    // 트레이에 숨어 돌 때는 확인 창을 볼 수 없으니 텔레그램·디스코드로도 한 번 알린다. 저절로 다시 켜지는 않는다.
+    announceUpdate?.(info.version).catch(() => {});
     if (!window) return;
     const { response } = await dialog.showMessageBox(window, {
       type: "info",
@@ -249,8 +252,9 @@ if (!app.requestSingleInstanceLock()) {
 
   app.whenReady().then(async () => {
     // 서버 모듈은 키 파일 위치를 정한 뒤에 띄운다. 앱 폴더는 읽기 전용이라 사용자 데이터 폴더에 둔다.
-    const { startServer, announceScreenerStop } = await import("../server.mjs");
+    const { startServer, announceScreenerStop, announceUpdateReady } = await import("../server.mjs");
     announceStop = announceScreenerStop;
+    announceUpdate = announceUpdateReady;
     try {
       ({ url: origin } = await startServer({
         port: PORT,
@@ -259,6 +263,7 @@ if (!app.requestSingleInstanceLock()) {
         notifyLocal: (title, body) => Notification.isSupported() && new Notification({ title, body }).show(),
         renderImage: (svg) => svgToPng(BrowserWindow, svg),
         telegramCommands: true,
+        healthcheck: true,
         // 키 파일의 비밀 값을 윈도우 계정에 묶어 암호화한다(다른 PC·다른 계정에서는 풀리지 않는다). 쓸 수 없는 환경이면 평문 그대로.
         protect: safeStorage.isEncryptionAvailable()
           ? { encrypt: (text) => safeStorage.encryptString(text).toString("base64"), decrypt: (data) => safeStorage.decryptString(Buffer.from(data, "base64")) }

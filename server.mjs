@@ -2,7 +2,7 @@
 import { createServer } from "node:http";
 import { spawn } from "node:child_process";
 import { randomBytes } from "node:crypto";
-import { existsSync, readFileSync, renameSync, rmSync, writeFileSync } from "node:fs";
+import { copyFileSync, existsSync, readFileSync, renameSync, rmSync, writeFileSync } from "node:fs";
 import { appendFile, copyFile, mkdir, readFile, rename, rm, writeFile } from "node:fs/promises";
 import { homedir, tmpdir } from "node:os";
 import { delimiter, dirname, extname, join, normalize, resolve, sep } from "node:path";
@@ -413,6 +413,7 @@ const SECRET_NAMES = new Set(["token", "webhook", "key", "secret", "passphrase"]
 let protect = null;
 let sealBroken = false; // 암호화가 실패하면 읽을 때마다 파일을 다시 쓰지 않게 한다
 let keyAlarm = false;
+let bakAlarm = false;
 const lockedOf = new WeakMap(); // 풀지 못한 값: readKeys가 돌려준 객체 → [{ path, raw }]. 다시 쓸 때 파일에서 사라지지 않게 한다
 
 /** 비밀 문자열이 있는 자리를 [부모, 이름, 경로]로 모은다. 맨 위에서는 AI 서비스 이름만, 그 아래에서는 SECRET_NAMES만 비밀이다. */
@@ -447,6 +448,11 @@ function seal(tree) {
 // 동시에 두 곳이 써도 섞이지 않게 한 번에(동기) 임시 파일에 쓰고 바꿔 끼운다.
 function writeKeyFile(tree) {
   const temp = `${keyFile}.tmp`, text = JSON.stringify(tree, null, 2);
+  // 직전 파일을 .bak으로 남긴다(암호문 그대로). 깨진 파일로 멀쩡한 백업을 덮지 않게 읽히는 것만 남긴다.
+  try {
+    JSON.parse(readFileSync(keyFile, "utf8"));
+    copyFileSync(keyFile, `${keyFile}.bak`);
+  } catch {}
   writeFileSync(temp, text, { mode: 0o600 });
   try {
     renameSync(temp, keyFile);
@@ -499,16 +505,65 @@ function keyTrouble(paths, reason) {
   screenerBroadcast("ChartDesk 키 오류", body).catch(() => {});
 }
 
-export async function readKeys() {
+const pause = (ms) => new Promise((done) => setTimeout(done, ms));
+const bad = (message) => Object.assign(new Error(message), { status: 400 });
+
+/**
+ * 키 파일을 읽어 { keys, fromBak }로 돌려준다. 파일이 없을 때만 빈 키다.
+ * 잠깐 잠겼거나(EBUSY) 쓰는 중에 읽힌 것은 200ms 간격으로 세 번까지 다시 읽고, 끝내 깨져 있으면 .bak에서 읽고 한 번 알린다.
+ * 그래도 못 읽으면 던진다. 빈 키로 돌려주면 그 순간의 저장이 모든 키를 지운다.
+ */
+async function readKeyTree() {
+  let error;
+  for (let attempt = 0; attempt < 3; attempt += 1) {
+    if (attempt) await pause(200);
+    try {
+      const keys = JSON.parse(await readFile(keyFile, "utf8"));
+      bakAlarm = false;
+      return { keys, fromBak: false };
+    } catch (failure) {
+      if (failure?.code === "ENOENT") return { keys: {}, fromBak: false };
+      error = failure;
+    }
+  }
+  if (!(error instanceof SyntaxError)) throw new Error(`키 파일을 읽지 못했습니다: ${error?.message ?? error}`);
   let keys;
   try {
-    keys = JSON.parse(await readFile(keyFile, "utf8"));
+    keys = JSON.parse(await readFile(`${keyFile}.bak`, "utf8"));
   } catch {
-    return {};
+    throw new Error(`키 파일이 깨졌고 백업도 읽지 못했습니다: ${error.message}`);
   }
+  if (!bakAlarm) {
+    bakAlarm = true;
+    const body = "키 파일(ai-keys.json)이 깨져 직전 백업(.bak)에서 읽었습니다. 마지막으로 바꾼 설정 하나가 빠졌을 수 있으니 설정을 확인해 주세요.";
+    console.error("ChartDesk 키 파일 오류:", body);
+    try {
+      notifyLocal?.("ChartDesk 키 파일 오류", body);
+    } catch {}
+    screenerBroadcast("ChartDesk 키 파일 오류", body).catch(() => {});
+  }
+  return { keys, fromBak: true };
+}
+
+// 키 파일을 읽고-고치고-쓰는 일은 한 줄로 세운다. 겹치면 늦게 쓴 쪽이 앞의 변경(예: /멈춤)을 옛 값으로 덮는다.
+let keyTurn = Promise.resolve();
+/** 최신 키 파일을 읽어 change(keys)로 고치고 쓴다. change가 던지면 쓰지 않는다. 네트워크 확인은 부르기 전에 끝낸다(안에서 updateKeys를 다시 부르면 멈춘다). */
+export function updateKeys(change) {
+  const run = keyTurn.then(async () => {
+    const keys = await readKeys();
+    const out = await change(keys);
+    await writeKeys(keys);
+    return out;
+  });
+  keyTurn = run.catch(() => {});
+  return run;
+}
+
+export async function readKeys() {
+  const { keys, fromBak } = await readKeyTree();
   if (!keys || typeof keys !== "object") return {};
   const leaves = secretLeaves(keys);
-  if (protect && !sealBroken && leaves.some(([node, name]) => !node[name].startsWith(SEALED))) migrateKeys();
+  if (!fromBak && protect && !sealBroken && leaves.some(([node, name]) => !node[name].startsWith(SEALED))) migrateKeys();
   const sealed = leaves.filter(([node, name]) => node[name].startsWith(SEALED));
   if (!sealed.length) return keys;
   const raw = structuredClone(keys), failed = new Map();
@@ -603,10 +658,12 @@ async function handleAi(req, res, url) {
       sendJson(res, 400, { error: "잘못된 요청입니다" });
       return;
     }
-    if (key.trim()) keys[provider] = key.trim();
-    else delete keys[provider], forget(keys, provider);
-    await writeKeys(keys);
-    sendJson(res, 200, { connected: Boolean(keys[provider]) });
+    const connected = await updateKeys((fresh) => {
+      if (key.trim()) fresh[provider] = key.trim();
+      else delete fresh[provider], forget(fresh, provider);
+      return Boolean(fresh[provider]);
+    });
+    sendJson(res, 200, { connected });
     return;
   }
 
@@ -715,13 +772,13 @@ function notifyStatus(notify) {
 const refused = (status, message) => Object.assign(new Error(message), { permanent: status >= 400 && status < 500 && status !== 408 && status !== 429 });
 
 /** 메시지 서비스 하나에 보낸다. 실패하면 사람이 읽을 이유를 던진다. */
-async function deliver(channel, notify, text) {
+async function deliver(channel, notify, text, extra = {}) {
   if (channel === "telegram") {
     const { token, chatId } = notify.telegram;
     const upstream = await fetch(`${TELEGRAM_BASE}/bot${token}/sendMessage`, {
       method: "POST",
       headers: { "content-type": "application/json" },
-      body: JSON.stringify({ chat_id: chatId, text, disable_web_page_preview: true }),
+      body: JSON.stringify({ chat_id: chatId, text, disable_web_page_preview: true, ...extra }),
       signal: AbortSignal.timeout(10_000),
     });
     const body = await upstream.json().catch(() => ({}));
@@ -825,9 +882,9 @@ async function loadQueue() {
   }
 }
 async function saveQueue(queue) {
-  const file = queueFile(), temp = `${file}.tmp`;
-  await writeFile(temp, JSON.stringify(queue, null, 2));
-  await rename(temp, file);
+  const file = queueFile(), temp = `${file}.tmp`, text = JSON.stringify(queue, null, 2);
+  await writeFile(temp, text);
+  await swapIn(temp, file, text);
 }
 
 /** 못 보낸 글 [{ channel, text }]을 보관한다. 채널마다 200개까지, 넘치면 오래된 것부터 버린다. */
@@ -878,56 +935,54 @@ async function handleNotify(req, res, url) {
   const keys = await readKeys();
   const notify = notifyOf(keys);
   const route = `${req.method} ${url.pathname}`;
-  const save = async () => {
-    keys.notify = notify;
-    await writeKeys(keys);
-  };
 
   if (route === "GET /api/notify/status") {
     sendJson(res, 200, notifyStatus(notify));
     return;
   }
 
-  // 빈 문자열은 지우기, 보내지 않은 칸은 그대로 둔다.
+  // 빈 문자열은 지우기, 보내지 않은 칸은 그대로 둔다. 최신 파일을 다시 읽어 보낸 칸만 고친다.
   if (route === "POST /api/notify/config") {
     const body = await readBody(req, 10_000);
-    if (body.telegram && typeof body.telegram === "object") {
-      const { token, chatId } = body.telegram;
-      notify.telegram ??= {};
-      if (typeof token === "string") {
-        const value = token.trim();
-        if (value && !TELEGRAM_TOKEN.test(value)) {
-          sendJson(res, 400, { error: "텔레그램 봇 토큰 모양이 아닙니다 (예: 123456789:AA…)" });
-          return;
+    let status;
+    try {
+      status = await updateKeys((keys) => {
+        const notify = notifyOf(keys);
+        if (body.telegram && typeof body.telegram === "object") {
+          const { token, chatId } = body.telegram;
+          notify.telegram ??= {};
+          if (typeof token === "string") {
+            const value = token.trim();
+            if (value && !TELEGRAM_TOKEN.test(value)) throw bad("텔레그램 봇 토큰 모양이 아닙니다 (예: 123456789:AA…)");
+            // 다른 봇으로 바꾸면 그 봇이 찾은 대화 이름은 맞지 않는다.
+            if (value !== notify.telegram.token) delete notify.telegram.chatName;
+            if (value) notify.telegram.token = value;
+            else delete notify.telegram.token, forget(keys, "notify.telegram");
+          }
+          if (typeof chatId === "string" || typeof chatId === "number") {
+            const id = String(chatId).trim();
+            if (id && !/^-?\d+$|^@\w{4,}$/.test(id)) throw bad("채팅 ID는 숫자(또는 @채널이름)입니다");
+            if (id !== notify.telegram.chatId) delete notify.telegram.chatName;
+            if (id) notify.telegram.chatId = id;
+            else delete notify.telegram.chatId;
+          }
+          if (!notify.telegram.token && !notify.telegram.chatId) delete notify.telegram;
         }
-        // 다른 봇으로 바꾸면 그 봇이 찾은 대화 이름은 맞지 않는다.
-        if (value !== notify.telegram.token) delete notify.telegram.chatName;
-        if (value) notify.telegram.token = value;
-        else delete notify.telegram.token, forget(keys, "notify.telegram");
-      }
-      if (typeof chatId === "string" || typeof chatId === "number") {
-        const id = String(chatId).trim();
-        if (id && !/^-?\d+$|^@\w{4,}$/.test(id)) {
-          sendJson(res, 400, { error: "채팅 ID는 숫자(또는 @채널이름)입니다" });
-          return;
+        if (body.discord && typeof body.discord === "object" && typeof body.discord.webhook === "string") {
+          const webhook = body.discord.webhook.trim();
+          if (webhook && !validWebhook(webhook)) throw bad("디스코드 웹후크 주소가 아닙니다 (https://discord.com/api/webhooks/…)");
+          if (webhook) notify.discord = { webhook };
+          else delete notify.discord, forget(keys, "notify.discord");
         }
-        if (id !== notify.telegram.chatId) delete notify.telegram.chatName;
-        if (id) notify.telegram.chatId = id;
-        else delete notify.telegram.chatId;
-      }
-      if (!notify.telegram.token && !notify.telegram.chatId) delete notify.telegram;
+        keys.notify = notify;
+        return notifyStatus(notify);
+      });
+    } catch (error) {
+      if (!error?.status) throw error;
+      sendJson(res, error.status, { error: error.message });
+      return;
     }
-    if (body.discord && typeof body.discord === "object" && typeof body.discord.webhook === "string") {
-      const webhook = body.discord.webhook.trim();
-      if (webhook && !validWebhook(webhook)) {
-        sendJson(res, 400, { error: "디스코드 웹후크 주소가 아닙니다 (https://discord.com/api/webhooks/…)" });
-        return;
-      }
-      if (webhook) notify.discord = { webhook };
-      else delete notify.discord, forget(keys, "notify.discord");
-    }
-    await save();
-    sendJson(res, 200, notifyStatus(notify));
+    sendJson(res, 200, status);
     return;
   }
 
@@ -950,10 +1005,20 @@ async function handleNotify(req, res, url) {
       sendJson(res, 404, { error: "봇이 받은 메시지가 없습니다. 텔레그램에서 봇에게 아무 메시지나 보낸 뒤 다시 누르세요" });
       return;
     }
-    notify.telegram.chatId = String(chat.id);
-    notify.telegram.chatName = chat.title ?? ([chat.first_name, chat.last_name].filter(Boolean).join(" ") || chat.username || "");
-    await save();
-    sendJson(res, 200, notifyStatus(notify));
+    try {
+      sendJson(res, 200, await updateKeys((keys) => {
+        const fresh = notifyOf(keys);
+        // 찾는 사이에 토큰을 바꾸거나 지웠으면 그 봇의 대화를 저장하지 않는다.
+        if (fresh.telegram?.token !== token) throw bad("찾는 사이에 봇 토큰이 바뀌었습니다. 다시 눌러 주세요");
+        fresh.telegram.chatId = String(chat.id);
+        fresh.telegram.chatName = chat.title ?? ([chat.first_name, chat.last_name].filter(Boolean).join(" ") || chat.username || "");
+        keys.notify = fresh;
+        return notifyStatus(fresh);
+      }));
+    } catch (error) {
+      if (!error?.status) throw error;
+      sendJson(res, error.status, { error: error.message });
+    }
     return;
   }
 
@@ -1006,11 +1071,32 @@ async function loadScreenerState() {
   }
   throw new Error(`장부 파일을 읽지 못했습니다: ${firstError?.message}`);
 }
+/**
+ * 임시 파일을 제자리로 바꿔 끼운다. 윈도우에서는 다른 곳(백신·백업 등)이 파일을 잡은 순간 EPERM이 난다.
+ * 그때는 잠깐씩 세 번 다시 해 보고, 그래도 안 되면 키 파일처럼 바로 덮어쓴다(저장을 못 하면 방금 낸 주문이 장부에서 빠진다).
+ */
+export async function swapIn(temp, file, text, move = rename) {
+  for (let attempt = 0; ; attempt += 1) {
+    try {
+      await move(temp, file);
+      return;
+    } catch (error) {
+      if (!["EPERM", "EACCES", "EBUSY"].includes(error?.code)) throw error;
+      if (attempt < 3) {
+        await pause(100);
+        continue;
+      }
+      await writeFile(file, text);
+      await rm(temp, { force: true });
+      return;
+    }
+  }
+}
 async function saveScreenerState(state) {
-  const file = stateFile(), temp = `${file}.tmp`;
-  await writeFile(temp, JSON.stringify(state, null, 2));
+  const file = stateFile(), temp = `${file}.tmp`, text = JSON.stringify(state, null, 2);
+  await writeFile(temp, text);
   if (existsSync(file)) await copyFile(file, `${file}.bak`);
-  await rename(temp, file);
+  await swapIn(temp, file, text);
   stateAlarm = false;
 }
 let notifyLocal = null;
@@ -1025,22 +1111,78 @@ const screener = createScreener({
   renderImage: (svg) => (renderImage ? renderImage(svg) : Promise.reject(new Error("그림 변환기가 없습니다"))),
 });
 
+let retryWaits = [10_000, 60_000];
+/**
+ * 첫 전송 결과만 기다려 돌려준다. 스크리너는 이 알림을 매매 순서(serial) 안에서 기다리므로, 여기서 70초를 붙잡으면 그동안 청산·진입이 밀린다.
+ * 아무 데도 못 갔으면 뒤에서 10초, 60초 뒤 남은 조각만 다시 보내고, 끝내 못 간 것은 보관한다.
+ */
 async function screenerBroadcast(title, body, photos = []) {
   const notify = notifyOf(await readKeys());
-  // 네트워크가 잠깐 끊겨 아무 데도 못 갔으면 10초, 60초 뒤 다시 보낸다. 한 곳이라도 갔으면 중복을 피하려고 그만둔다.
-  let result, lost;
-  for (const wait of [0, 10_000, 60_000]) {
-    if (wait) await new Promise((done) => setTimeout(done, wait));
-    result = await broadcast(notify, title, body, photos, (lost = []));
-    const states = Object.values(result);
-    if (states.includes("ok") || states.every((s) => s === "off")) break;
-  }
-  // 끝내 못 간 것은 보관해 두었다가 다시 보내고, 한 곳이라도 갔으면 통신이 돌아온 것이니 밀린 것을 바로 보낸다.
-  await queueNotices(lost);
-  if (Object.values(result).includes("ok")) flushNotifyQueue();
+  const lost = [];
+  const result = await broadcast(notify, title, body, photos, lost);
+  const states = Object.values(result);
   // 보낸 결과를 남겨서 알림이 왜 안 왔는지 나중에 확인할 수 있게 한다.
-  await appendFile(join(dirname(keyFile), "notify-log.txt"), `${new Date().toISOString()} ${title} ${JSON.stringify(result)}\n`).catch(() => {});
+  const log = (note, value) => appendFile(join(dirname(keyFile), "notify-log.txt"), `${new Date().toISOString()} ${title}${note} ${JSON.stringify(value)}\n`).catch(() => {});
+  if (states.includes("ok") || !lost.length) {
+    // 한 곳이라도 갔으면 중복을 피하려고 다시 보내지 않고 못 간 것만 보관한다. 통신이 돌아온 것이니 밀린 것도 바로 보낸다.
+    await queueNotices(lost);
+    if (states.includes("ok")) flushNotifyQueue();
+  } else retryLater(notify, lost, photos, log).catch((error) => console.error("알림 재전송:", error?.message ?? error));
+  await log("", result);
   return result;
+}
+
+/** 못 간 조각 [{ channel, text }]만 채널별 순서대로 다시 보낸다. 글이 다 간 채널에는 처음에 못 보낸 사진도 보낸다. */
+async function retryLater(notify, lost, photos, log) {
+  let left = lost;
+  const waiting = new Set(lost.map((item) => item.channel));
+  for (const wait of retryWaits) {
+    await new Promise((done) => setTimeout(done, wait).unref());
+    const still = [], down = new Set();
+    for (const item of left) {
+      // 한 채널의 조각은 순서대로 가야 하니 하나가 막히면 그 채널의 나머지는 다음 차례로 미룬다.
+      if (down.has(item.channel)) still.push(item);
+      else {
+        try {
+          await deliver(item.channel, notify, item.text);
+        } catch (error) {
+          if (error?.permanent) console.error("알림을 버립니다:", error?.message ?? error);
+          else down.add(item.channel), still.push(item);
+        }
+      }
+    }
+    for (const channel of [...waiting].filter((name) => !down.has(name))) {
+      waiting.delete(channel);
+      for (const photo of await photos) await deliverPhoto(channel, notify, photo).catch((error) => console.error("사진 전송:", error?.message ?? error));
+    }
+    left = still;
+    if (!left.length) break;
+  }
+  await queueNotices(left);
+  if (!left.length) flushNotifyQueue();
+  await log(" (다시 보냄)", { left: left.length });
+}
+
+/** 새 버전을 내려받아 준비됐다고 버전마다 한 번 알린다. 다시 켜는 것은 사용자가 한다(포지션을 든 채 저절로 꺼지지 않게). */
+let updateTold = "";
+export async function announceUpdateReady(version) {
+  if (!version || updateTold === version) return null;
+  updateTold = version;
+  return screenerBroadcast("ChartDesk 업데이트", `새 버전 ${version} 준비됨 · 앱을 다시 켜야 적용됩니다.`);
+}
+
+/** 생존 신호: 설정한 주소(healthchecks.io 등)를 부른다. 앱이나 PC가 꺼져 핑이 끊기면 그 서비스가 알려 준다. 실패는 적어만 둔다. */
+export async function pingHealth() {
+  try {
+    const url = screenerOf(await readKeys()).healthcheckUrl;
+    if (typeof url !== "string" || !url.startsWith("https://")) return false;
+    const upstream = await fetch(url, { signal: AbortSignal.timeout(10_000) });
+    if (!upstream.ok) throw new Error(`HTTP ${upstream.status}`);
+    return true;
+  } catch (error) {
+    console.error("생존 신호:", error?.message ?? error);
+    return false;
+  }
 }
 
 /** 실계좌 자동매매를 켜고 끌 때 텔레그램·디스코드로 알린다. */
@@ -1054,17 +1196,29 @@ function announceLive(on, lines = []) {
 // ---------- 텔레그램 원격 조작 ----------
 // 알림을 받는 개인 대화(chatId, 1:1 대화만)에서 온 명령만 받는다. 앱이 꺼져 있던 동안 쌓인 5분 넘은 명령은 실행하지 않는다.
 // 정리는 실수로 누르지 않게 2분 안에 /정리확인을 한 번 더 보내야 한다. 데스크톱 앱에서만 돈다.
-export const TELEGRAM_HELP = ["ChartDesk 명령", "/현황 · 지금 실계좌 자산·보유·손익", "/멈춤 · 실계좌 새 진입을 멈춤(포지션과 손절·익절은 그대로)", "/정리 · 앱이 연 실계좌 포지션을 시장가로 정리(확인 한 번 더)", "/재개 · 낙폭 차단기를 풀고 고점을 지금 자산으로 다시 잡음", "/주간 · 지난 7일 실거래 대 백테스트", "/도움 · 이 목록"].join("\n");
-const COMMANDS = { "/현황": "status", "/status": "status", "/멈춤": "stop", "/stop": "stop", "/정리": "close", "/close": "close", "/정리확인": "confirm", "/confirm": "confirm", "/재개": "resume", "/resume": "resume", "/주간": "weekly", "/weekly": "weekly", "/도움": "help", "/help": "help", "/start": "help" };
+export const TELEGRAM_HELP = ["ChartDesk 명령", "/현황 · 지금 실계좌 자산·보유·손익", "/멈춤 · 실계좌 새 진입을 멈춤(포지션과 손절·익절은 그대로)", "/시작 · 실계좌 자동매매를 다시 켬(거래 키가 있어야 함)", "/정리 · 앱이 연 실계좌 포지션을 시장가로 정리(확인 한 번 더)", "/재개 · 낙폭 차단기만 풀고 고점을 지금 자산으로 다시 잡음(자동매매를 켜지는 않음)", "/주간 · 지난 7일 실거래 대 백테스트", "/도움 · 이 목록"].join("\n");
+const COMMANDS = { "/현황": "status", "/status": "status", "/멈춤": "stop", "/stop": "stop", "/시작": "on", "/on": "on", "/정리": "close", "/close": "close", "/정리확인": "confirm", "/confirm": "confirm", "/재개": "resume", "/resume": "resume", "/주간": "weekly", "/weekly": "weekly", "/도움": "help", "/help": "help", "/start": "help" };
+// 텔레그램 입력창의 명령 목록(영문 이름만 등록할 수 있다)과 답장에 붙이는 고정 버튼.
+const TELEGRAM_MENU = [["status", "현황 · 실계좌 자산·보유·손익"], ["stop", "멈춤 · 실계좌 새 진입 멈춤"], ["on", "시작 · 실계좌 자동매매 켜기"], ["close", "정리 · 실계좌 포지션 시장가 정리(확인 한 번 더)"], ["resume", "재개 · 낙폭 차단기 풀기"], ["weekly", "주간 · 지난 7일 실거래 대 백테스트"], ["help", "도움 · 명령 목록"]];
+const TELEGRAM_KEYBOARD = { reply_markup: { keyboard: [["/현황", "/주간"], ["/멈춤", "/시작", "/도움"]], resize_keyboard: true } };
 let closeAsked = 0;
 
-async function setLiveTrading(on) {
-  const keys = await readKeys(), config = screenerOf(keys);
-  const was = Boolean(config.liveTrading);
-  config.liveTrading = on && Boolean(config.okxTrade);
-  keys.screener = config;
-  await writeKeys(keys);
-  return was;
+/** 실계좌 자동매매를 켜고 끈다. 거래 키가 없으면 켜지지 않는다. { was: 전에 켜져 있었나, on: 지금 켜졌나, config } */
+function setLiveTrading(on) {
+  return updateKeys((keys) => {
+    const config = screenerOf(keys), was = Boolean(config.liveTrading);
+    config.liveTrading = on && Boolean(config.okxTrade);
+    keys.screener = config;
+    return { was, on: config.liveTrading, config };
+  });
+}
+
+/** 진입 1회 금액 한 줄(실계좌 자산을 읽는다). 못 읽어도 명령은 이미 처리됐으니 이유만 적는다. */
+async function previewLine(config) {
+  const view = await livePreview(config).catch((error) => ({ error: String(error?.message ?? error) }));
+  if (!view.stock) return `진입 금액을 읽지 못했습니다(${view.error ?? "자산 없음"}).`;
+  const usdt = (amount) => `${Math.round(amount)} USDT`;
+  return `진입 1회 금액: 주식 약 ${usdt(view.stock.perEntry)}${view.coin ? ` · 코인 약 ${usdt(view.coin.perEntry)}` : ""} (자산 ${usdt(view.equity)})`;
 }
 
 /** 명령 하나를 처리하고 답할 글을 돌려준다(현황·멈춤·정리는 그 결과 알림이 따로 가므로 짧게). */
@@ -1075,9 +1229,20 @@ export async function telegramCommand(text, now = Date.now()) {
     return null;
   }
   if (action === "stop") {
-    const was = await setLiveTrading(false);
-    if (was) await announceLive(false, ["텔레그램 /멈춤으로 멈췄습니다. 포지션 정리는 /정리"]);
-    return was ? null : "실계좌 자동매매는 이미 꺼져 있습니다.";
+    const { was } = await setLiveTrading(false);
+    if (was) await announceLive(false, ["텔레그램 /멈춤으로 멈췄습니다. 포지션 정리는 /정리 · 다시 켜려면 /시작"]);
+    return was ? null : "실계좌 자동매매는 이미 꺼져 있습니다. 다시 켜려면 /시작";
+  }
+  if (action === "on") {
+    const { was, on, config } = await setLiveTrading(true);
+    if (!on) return "실계좌 거래 키가 없어(또는 풀지 못해) 켤 수 없습니다. 앱 설정에서 OKX 거래 키(읽기+거래)를 먼저 넣어 주세요.";
+    if (!was) await announceLive(true);
+    return [
+      was ? "실계좌 자동매매는 이미 켜져 있습니다." : "실계좌 자동매매를 켰습니다.",
+      await previewLine(config),
+      ...(config.enabled ? [] : ["⚠️ 스크리너가 꺼져 있어 신호를 확인하지 않습니다. 앱 설정에서 스크리너를 켜야 주문이 나갑니다."]),
+      "멈추려면 /멈춤",
+    ].join("\n");
   }
   if (action === "close") {
     const state = await loadScreenerState();
@@ -1100,13 +1265,38 @@ export async function telegramCommand(text, now = Date.now()) {
   }
   if (action === "resume") {
     await screener.resetBreaker(); // 결과 알림은 따로 간다. 실패하면 던져서 이유를 답장한다
-    return null;
+    return `낙폭 차단기만 풀었습니다 · 자동매매는 지금 ${screenerOf(await readKeys()).liveTrading ? "켜짐" : "꺼짐(켜려면 /시작)"}`;
   }
   return TELEGRAM_HELP;
 }
 
+const telegramCall = async (token, method, init = {}) => {
+  const upstream = await fetch(`${TELEGRAM_BASE}/bot${token}/${method}`, { signal: AbortSignal.timeout(10_000), ...init });
+  const body = await upstream.json().catch(() => ({}));
+  if (!upstream.ok || body.ok === false) throw refused(upstream.status, body.description ?? `HTTP ${upstream.status}`);
+  return body.result;
+};
+
+/**
+ * 앱을 켤 때 쌓여 있던 업데이트를 버리고 다음에 받을 offset을 돌려준다(offset=-1은 마지막 하나만 주고 그 앞은 지운다).
+ * 끄기 직전에 처리한 명령은 텔레그램에 확인이 안 가 있어서, 그냥 0부터 받으면 5분 안의 /재개·/멈춤·/시작이 한 번 더 실행된다.
+ */
+export async function telegramStartOffset(token) {
+  const last = (await telegramCall(token, "getUpdates?offset=-1&timeout=0") ?? []).at(-1);
+  return last ? last.update_id + 1 : 0;
+}
+
+/** 입력창의 "/" 목록에 영문 별칭을 한글 설명과 함께 올린다. */
+export function registerTelegramCommands(token) {
+  return telegramCall(token, "setMyCommands", {
+    method: "POST",
+    headers: { "content-type": "application/json" },
+    body: JSON.stringify({ commands: TELEGRAM_MENU.map(([command, description]) => ({ command, description })) }),
+  });
+}
+
 async function pollTelegram() {
-  let offset = 0;
+  let offset = 0, ready = "";
   const wait = (ms) => new Promise((done) => setTimeout(done, ms));
   for (;;) {
     try {
@@ -1114,6 +1304,12 @@ async function pollTelegram() {
       if (!tg?.token || !tg?.chatId) {
         await wait(60_000);
         continue;
+      }
+      // 켠 직후(또는 봇을 바꾼 직후) 한 번: 밀린 업데이트를 버리고 명령 목록을 올린다.
+      if (ready !== tg.token) {
+        offset = await telegramStartOffset(tg.token);
+        ready = tg.token;
+        registerTelegramCommands(tg.token).catch((error) => console.error("텔레그램 명령 목록:", error?.message ?? error));
       }
       const upstream = await fetch(`${TELEGRAM_BASE}/bot${tg.token}/getUpdates?timeout=50&offset=${offset}&allowed_updates=${encodeURIComponent('["message"]')}`, { signal: AbortSignal.timeout(65_000) });
       const body = await upstream.json().catch(() => ({}));
@@ -1124,7 +1320,7 @@ async function pollTelegram() {
         if (!message || message.chat?.type !== "private" || String(message.chat.id) !== String(tg.chatId) || typeof message.text !== "string") continue;
         if (!message.text.startsWith("/") || Date.now() - message.date * 1000 > 5 * 60_000) continue;
         const reply = await telegramCommand(message.text).catch((error) => `명령을 처리하지 못했습니다: ${error.message}`);
-        if (reply) await deliver("telegram", notify, reply).catch((error) => console.error("텔레그램 답장:", error?.message ?? error));
+        if (reply) await deliver("telegram", notify, reply, TELEGRAM_KEYBOARD).catch((error) => console.error("텔레그램 답장:", error?.message ?? error));
       }
     } catch (error) {
       console.error("텔레그램 명령 확인:", error?.message ?? error);
@@ -1156,6 +1352,7 @@ async function screenerStatus(config) {
     livePositions: [...(state.positions ?? []), ...(state.coin?.positions ?? []), ...(state.coin?.pending ?? [])].filter((p) => p.demo?.acct === "live" || p.added?.demo?.acct === "live").length,
     exposure: typeof config.exposure === "number" ? config.exposure : "full",
     exposures: EXPOSURES,
+    healthcheckUrl: typeof config.healthcheckUrl === "string" ? config.healthcheckUrl : "",
     lastDay: state.lastDay ?? null,
     lastRun: state.lastRun ?? null,
     positions: state.positions ?? [],
@@ -1183,84 +1380,83 @@ async function handleScreener(req, res, url) {
   }
 
   // 보내지 않은 칸은 그대로 둔다. okx: null이면 모의투자 키를 지운다.
+  // 확인(거래소에 키를 물어보는 것 포함)을 먼저 끝내고, 저장할 때 최신 파일을 다시 읽어 보낸 칸만 고친다.
+  // 키 확인을 기다리는 사이에 온 /멈춤을 옛 값으로 되돌리지 않는다.
   if (route === "POST /api/screener/config") {
     const body = await readBody(req, 10_000);
-    const wasEnabled = Boolean(config.enabled);
-    if (typeof body.enabled === "boolean") config.enabled = body.enabled;
-    if (typeof body.preset === "string") {
-      if (!PRESETS[body.preset]) {
-        sendJson(res, 400, { error: "없는 운용 방식입니다" });
-        return;
-      }
-      config.preset = body.preset;
+    const fail = (message) => sendJson(res, 400, { error: message });
+    const credsOf = (given) => Object.fromEntries(["key", "secret", "passphrase"].map((name) => [name, typeof given[name] === "string" ? given[name].trim() : ""]));
+    const whole = (creds) => creds.key && creds.secret && creds.passphrase && !Object.values(creds).some((v) => v.length > 200);
+    if (typeof body.preset === "string" && !PRESETS[body.preset]) return fail("없는 운용 방식입니다");
+    if ("exposure" in body && !EXPOSURES.some((e) => e.value === body.exposure)) return fail("없는 노출 배수입니다");
+    // 생존 신호 주소(선택): 빈 글이면 지운다. 비밀이 아니라 상태에 그대로 보여 준다.
+    let health;
+    if ("healthcheckUrl" in body) {
+      health = typeof body.healthcheckUrl === "string" ? body.healthcheckUrl.trim() : null;
+      if (health === null || health.length > 200 || (health && !(URL.canParse(health) && new URL(health).protocol === "https:"))) return fail("생존 신호 주소는 https://로 시작하는 200자 이하 주소여야 합니다");
     }
-    if (typeof body.demoTrading === "boolean") config.demoTrading = body.demoTrading;
-    if ("exposure" in body) {
-      if (!EXPOSURES.some((e) => e.value === body.exposure)) {
-        sendJson(res, 400, { error: "없는 노출 배수입니다" });
-        return;
-      }
-      if (body.exposure === "full") delete config.exposure;
-      else config.exposure = body.exposure;
-    }
-    if (body.okx === null) {
-      delete config.okx, forget(keys, "screener.okx");
-      config.demoTrading = false;
-    } else if (body.okx && typeof body.okx === "object") {
-      const okx = Object.fromEntries(["key", "secret", "passphrase"].map((name) => [name, typeof body.okx[name] === "string" ? body.okx[name].trim() : ""]));
-      if (!okx.key || !okx.secret || !okx.passphrase || Object.values(okx).some((v) => v.length > 200)) {
-        sendJson(res, 400, { error: "API 키, 시크릿, 암호를 모두 넣으세요" });
-        return;
-      }
+    let okx, okxTrade;
+    if (body.okx && typeof body.okx === "object") {
+      okx = credsOf(body.okx);
+      if (!whole(okx)) return fail("API 키, 시크릿, 암호를 모두 넣으세요");
       // 저장 전에 모의투자 계좌에서 실제로 되는지 확인한다(실계좌 키는 모의투자에서 거절된다).
       try {
         await demoAccount(okx);
       } catch (error) {
-        sendJson(res, 400, { error: `OKX 모의투자 키 확인 실패: ${error.message}` });
-        return;
+        return fail(`OKX 모의투자 키 확인 실패: ${error.message}`);
       }
-      config.okx = okx;
     }
-    if (config.demoTrading && !config.okx) config.demoTrading = false;
     // 실계좌 거래 키: 읽기+거래 권한만 받는다(출금 권한이 있으면 거절). okxTrade: null이면 지우고 실계좌 자동매매도 끈다.
-    const wasLive = Boolean(config.liveTrading);
-    if (body.okxTrade === null) {
-      delete config.okxTrade, forget(keys, "screener.okxTrade");
-      config.liveTrading = false;
-    } else if (body.okxTrade && typeof body.okxTrade === "object") {
-      const creds = Object.fromEntries(["key", "secret", "passphrase"].map((name) => [name, typeof body.okxTrade[name] === "string" ? body.okxTrade[name].trim() : ""]));
-      if (!creds.key || !creds.secret || !creds.passphrase || Object.values(creds).some((v) => v.length > 200)) {
-        sendJson(res, 400, { error: "API 키, 시크릿, 암호를 모두 넣으세요" });
-        return;
-      }
+    if (body.okxTrade && typeof body.okxTrade === "object") {
+      okxTrade = credsOf(body.okxTrade);
+      if (!whole(okxTrade)) return fail("API 키, 시크릿, 암호를 모두 넣으세요");
       try {
-        await checkTradeKey(creds);
+        await checkTradeKey(okxTrade);
       } catch (error) {
-        sendJson(res, 400, { error: `OKX 거래 키 확인 실패: ${error.message}` });
-        return;
+        return fail(`OKX 거래 키 확인 실패: ${error.message}`);
       }
-      config.okxTrade = creds;
     }
-    if (typeof body.liveTrading === "boolean") config.liveTrading = body.liveTrading;
-    if (config.liveTrading && !config.okxTrade) config.liveTrading = false;
-    keys.screener = config;
-    await writeKeys(keys);
-    if (Boolean(config.enabled) !== wasEnabled) screener.announce(Boolean(config.enabled), config.enabled ? "설정에서 켬" : "설정에서 끔").catch(() => {});
-    if (Boolean(config.liveTrading) !== wasLive) announceLive(Boolean(config.liveTrading)).catch(() => {});
-    sendJson(res, 200, await screenerStatus(config));
+    let wasEnabled, wasLive;
+    const saved = await updateKeys((fresh) => {
+      const config = screenerOf(fresh);
+      wasEnabled = Boolean(config.enabled), wasLive = Boolean(config.liveTrading);
+      if (typeof body.enabled === "boolean") config.enabled = body.enabled;
+      if (typeof body.preset === "string") config.preset = body.preset;
+      if (typeof body.demoTrading === "boolean") config.demoTrading = body.demoTrading;
+      if ("exposure" in body) {
+        if (body.exposure === "full") delete config.exposure;
+        else config.exposure = body.exposure;
+      }
+      if (health) config.healthcheckUrl = health;
+      else if (health === "") delete config.healthcheckUrl;
+      if (body.okx === null) {
+        delete config.okx, forget(fresh, "screener.okx");
+        config.demoTrading = false;
+      } else if (okx) config.okx = okx;
+      if (config.demoTrading && !config.okx) config.demoTrading = false;
+      if (body.okxTrade === null) {
+        delete config.okxTrade, forget(fresh, "screener.okxTrade");
+        config.liveTrading = false;
+      } else if (okxTrade) config.okxTrade = okxTrade;
+      if (typeof body.liveTrading === "boolean") config.liveTrading = body.liveTrading;
+      if (config.liveTrading && !config.okxTrade) config.liveTrading = false;
+      fresh.screener = config;
+      return config;
+    });
+    if (Boolean(saved.enabled) !== wasEnabled) screener.announce(Boolean(saved.enabled), saved.enabled ? "설정에서 켬" : "설정에서 끔").catch(() => {});
+    if (Boolean(saved.liveTrading) !== wasLive) announceLive(Boolean(saved.liveTrading)).catch(() => {});
+    if (health) pingHealth();
+    sendJson(res, 200, await screenerStatus(saved));
     return;
   }
 
   // 실계좌 자동매매 멈춤. closeAll이면 실계좌로 연 우리 포지션을 시장가로 정리하고 대기 지정가를 지운다(손으로 연 포지션은 건드리지 않는다).
   if (route === "POST /api/screener/live/stop") {
     const body = await readBody(req, 1_000).catch(() => ({}));
-    const wasLive = Boolean(config.liveTrading);
-    config.liveTrading = false;
-    keys.screener = config;
-    await writeKeys(keys);
+    const { was: wasLive, config: saved } = await setLiveTrading(false);
     const lines = await screener.stopLive({ closeAll: body?.closeAll === true });
     if (wasLive || lines.length) await announceLive(false, lines).catch(() => {});
-    sendJson(res, 200, { ...(await screenerStatus(config)), lines });
+    sendJson(res, 200, { ...(await screenerStatus(saved)), lines });
     return;
   }
 
@@ -1321,16 +1517,18 @@ async function handleScreener(req, res, url) {
       sendJson(res, 400, { error: `OKX 키 확인 실패: ${error.message}` });
       return;
     }
-    config.okxRead = creds;
-    keys.screener = config;
-    await writeKeys(keys);
+    await updateKeys((fresh) => {
+      fresh.screener = { ...screenerOf(fresh), okxRead: creds };
+    });
     sendJson(res, 200, await readAccountStatus(creds));
     return;
   }
   if (route === "DELETE /api/screener/account") {
-    delete config.okxRead, forget(keys, "screener.okxRead");
-    keys.screener = config;
-    await writeKeys(keys);
+    await updateKeys((fresh) => {
+      const latest = screenerOf(fresh);
+      delete latest.okxRead, forget(fresh, "screener.okxRead");
+      fresh.screener = latest;
+    });
     sendJson(res, 200, { connected: false });
     return;
   }
@@ -1434,7 +1632,8 @@ export function configure(options = {}) {
   protect = options.protect ?? null;
   notifyLocal = options.notifyLocal ?? null;
   renderImage = options.renderImage ?? null;
-  sealBroken = keyAlarm = false;
+  retryWaits = options.retryWaits ?? [10_000, 60_000];
+  sealBroken = keyAlarm = bakAlarm = false;
 }
 
 export function startServer(options = {}) {
@@ -1449,10 +1648,15 @@ export function startServer(options = {}) {
       if (options.screener !== false) screener.start();
       // 텔레그램 명령은 한 곳에서만 받아야 한다(두 곳이 받으면 명령을 서로 가로챈다). 데스크톱 앱이 켤 때만.
       if (options.telegramCommands) pollTelegram();
+      // 생존 신호도 늘 켜 두는 데스크톱 앱에서만 보낸다(개발용 실행이 대신 보내면 앱이 꺼진 것을 가린다).
+      if (options.healthcheck) pingHealth(), setInterval(pingHealth, 5 * 60_000).unref();
       done({ port, url: `http://127.0.0.1:${port}/` });
     });
   });
 }
+
+/** 서버를 닫는다(테스트용). */
+export const stopServer = () => new Promise((done) => (server.close(done), server.closeAllConnections()));
 
 /** 앱을 끌 때 스크리닝이 켜져 있었으면 종료를 알린다. */
 export async function announceScreenerStop(why) {
