@@ -4521,18 +4521,22 @@
 	function screenerBook(state) {
 		const { coin, strategies } = state;
 		const strategy = row => strategies[row.kind]?.name ?? coinStrategyNames[row.kind] ?? row.kind;
+		const accountBadge = ({ demo }) => el('span', {
+			class: demo?.acct === 'live' ? 'connection-state connected' : 'connection-state',
+			text: demo?.acct === 'live' ? '실계좌' : demo?.acct === 'demo' ? '모의' : '신호만',
+		});
 		const item = (row, detail, ...extra) => el('li', {},
 			el('b', { text: `${ row.sym } · ${ strategy(row) }` }), ...extra, el('p', { class: 'hint', text: detail }));
 		const group = (title, rows) => el('details', {}, el('summary', { text: `${ title } (${ rows.length })` }),
 			rows.length ? el('ul', {}, ...rows) : el('p', { class: 'hint', text: '없음' }));
 		const recent = state.history.slice(-50).reverse();
 		return [
-			group('주식 보유', state.positions.map(p => item(p,
-				`${ p.day } 진입 · 진입가 ${ formatPrice(p.entry) } · ${ p.held }거래일 보유`))),
-			group('코인 보유', coin.positions.map(p => item(p, [
+			group('주식 보유(전략 장부)', state.positions.map(p => item(p,
+				`${ p.day } 진입 · 진입가 ${ formatPrice(p.entry) } · ${ p.held }거래일 보유`, accountBadge(p)))),
+			group('코인 보유(전략 장부)', coin.positions.map(p => item(p, [
 				p.dir < 0 ? '숏' : '롱', `진입가 ${ formatPrice(p.entry) }`, `손절 ${ formatPrice(p.stop) }`,
 				...(p.tp == null ? [] : [`익절 ${ formatPrice(p.tp) }`]), `${ p.held }봉 보유`,
-			].join(' · ')))),
+			].join(' · '), accountBadge(p)))),
 			group('코인 대기', coin.pending.map(p => item(p,
 				`지정가 ${ formatPrice(p.entry) } · 손절 ${ formatPrice(p.stop) } · 취소선 ${ formatPrice(p.cancel) } · ${ p.waited }봉 대기`))),
 			group('최근 기록', recent.map(p => item(p,
@@ -4616,8 +4620,9 @@
 		const tradeSaved = el('div', { class: 'sync-row' }, tradeHint, button('연결 끊기', () => {
 			if (confirm('실계좌 거래 키를 지우고 실계좌 자동매매를 끌까요?')) return save({ okxTrade: null });
 		}, 'clear-btn'));
-		const stopButtons = el('div', { class: 'sync-row' },
-			button('자동매매 멈춤', () => stopLive(false)), button('멈추고 실계좌 포지션 정리', () => stopLive(true)));
+		const summary = el('p', { class: 'hint' });
+		const stop = button('자동매매 멈춤', () => stopLive(false));
+		const stopButtons = el('div', { class: 'sync-row' }, stop, button('멈추고 실계좌 포지션 정리', () => stopLive(true)));
 		let readRequest = 0;
 		let state;
 
@@ -4733,7 +4738,14 @@
 			tradeHint.textContent = keyHint;
 			live.disabled = !connected;
 			live.checked = state.liveTrading;
-			stopButtons.hidden = !state.liveTrading;
+			stop.hidden = !state.liveTrading;
+			const count = state.livePositions ?? 0;
+			stopButtons.hidden = !state.liveTrading && count === 0;
+			const trading = connected ? `실계좌 자동매매 ${ state.liveTrading ? '켜짐' : '꺼짐' }` : '거래 키 없음';
+			const last = state.lastRun == null ? '아직 없음' : new Date(state.lastRun).toLocaleString('ko-KR', {
+				timeZone: 'Asia/Seoul', month: 'numeric', day: 'numeric', hour: '2-digit', minute: '2-digit', hourCycle: 'h23',
+			});
+			summary.textContent = `${ trading } · 실계좌 포지션 ${ count }개 · 마지막 확인 ${ last }`;
 			tradeLimits.textContent = `켜면 새 신호부터 모의 대신 실계좌로, 운용 방식의 비중 그대로 주문합니다. 안전장치: 1회 최대 자산의 ${ percent(maxEntry) }%, 하루 확정 손실이 자산의 ${ percent(dailyLoss) }%면 그날 새 진입을 멈춥니다.`;
 		}
 
@@ -4800,7 +4812,9 @@
 		}
 
 		function stopLive(closeAll) {
-			if (closeAll && !confirm('자동매매를 멈추고 앱이 실계좌로 연 포지션을 시장가로 정리할까요?')) return;
+			if (closeAll && !confirm(state.liveTrading
+				? '자동매매를 멈추고 앱이 실계좌로 연 포지션을 시장가로 정리할까요?'
+				: `실계좌에 남은 앱 포지션 ${ state.livePositions }개를 시장가로 정리할까요?`)) return;
 			return action('실계좌 자동매매 멈추는 중…', async () => {
 				const next = await screenerRequest('live/stop', { closeAll });
 				showState(next);
@@ -4817,11 +4831,10 @@
 			return save({ liveTrading: live.checked });
 		});
 
-		const run = button('지금 확인', () => action('주식·코인 확인 중…', async () => {
+		const run = button('지금 확인(미리보기)', () => action('주식·코인 미리보기 중…', async () => {
 			const { stocks, coins } = await screenerRequest('run', {});
 			results.replaceChildren(...screenerReports(stocks, coins));
-			if (stocks.fresh || coins.fresh) await loadStatus();
-			message.textContent = '확인했습니다.';
+			message.textContent = '미리보기(주문 없음)';
 		}));
 		enabled.addEventListener('change', () => save({ enabled: enabled.checked }));
 		demo.addEventListener('change', () => save({ demoTrading: demo.checked }));
@@ -4840,7 +4853,7 @@
 				tradeForm, tradeSaved, field('실계좌 자동매매', live), stopButtons, tradeLimits,
 				el('p', { class: 'hint', text: '이미 연 포지션의 손절·청산은 그 포지션을 연 계좌에서 계속합니다.' })),
 			el('div', { class: 'sync-row' }, run));
-		box.append(el('p', { class: 'title', text: '주식·코인 스크리너' }),
+		box.append(el('p', { class: 'title', text: '주식·코인 스크리너' }), summary,
 			el('p', { class: 'hint', text: '이 PC에서 ChartDesk가 켜져 있는 동안 미국장 마감 5분 뒤와 코인 4시간봉 마감마다 신호를 확인하고, 1분마다 코인 가격을 감시해 텔레그램·디스코드·윈도우로 알립니다. 실계좌 자동매매를 켜면 OKX 실계좌로 주문합니다(출금 권한 없는 키만). 스크리너를 켜 두면 Windows 로그인 때 트레이로 자동 시작합니다.' }),
 			controls, message, results, book);
 		Promise.resolve(screenerPending).catch(() => {}).then(loadStatus).catch(error => {

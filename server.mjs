@@ -3,7 +3,7 @@ import { createServer } from "node:http";
 import { spawn } from "node:child_process";
 import { randomBytes } from "node:crypto";
 import { existsSync } from "node:fs";
-import { appendFile, mkdir, readFile, rm, writeFile } from "node:fs/promises";
+import { appendFile, copyFile, mkdir, readFile, rename, rm, writeFile } from "node:fs/promises";
 import { homedir, tmpdir } from "node:os";
 import { delimiter, dirname, extname, join, normalize, resolve, sep } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -630,6 +630,21 @@ async function deliverPhoto(channel, notify, { png, caption }) {
   if (!upstream.ok) throw new Error(await upstreamError(upstream));
 }
 
+/** 긴 글을 줄 경계에서 size자 이하 조각으로 나눈다(한 줄이 더 길면 그 줄만 자른다). */
+export function chunks(text, size) {
+  const parts = [];
+  let part = "";
+  for (const line of text.split("\n")) {
+    for (let piece = line; ; piece = piece.slice(size)) {
+      const head = piece.slice(0, size);
+      if (part && part.length + 1 + head.length > size) parts.push(part), (part = "");
+      part = part ? `${part}\n${head}` : head;
+      if (piece.length <= size) break;
+    }
+  }
+  return [...parts, part];
+}
+
 /** 설정된 곳마다 보내고 결과를 { telegram: 'ok' | 'off' | 오류 문장, discord: … }로 돌려준다. photos: [{ png, caption }](또는 그 Promise)는 글 뒤에 사진으로. */
 async function broadcast(notify, title, body, photos = []) {
   const full = `${title ? `${title}\n` : ""}${body}`;
@@ -642,7 +657,7 @@ async function broadcast(notify, title, body, photos = []) {
     }
     try {
       // 매수 건마다 여러 줄이라 길어진다. 텔레그램은 4096자, 디스코드는 2000자까지 받는다.
-      await deliver(channel, notify, full.slice(0, channel === "telegram" ? 4000 : 1900));
+      for (const part of chunks(full, channel === "telegram" ? 4000 : 1900)) await deliver(channel, notify, part);
       // 사진이 안 가도 글은 이미 갔으니 성공으로 두고 이유만 덧붙인다.
       for (const photo of await photos) await deliverPhoto(channel, notify, photo).catch((error) => console.error("사진 전송:", error?.message ?? error));
       result[channel] = "ok";
@@ -768,19 +783,41 @@ async function handleNotify(req, res, url) {
 // 설정과 OKX 모의투자 키는 ai-keys.json의 screener에, 보유·기록은 같은 폴더의 screener-state.json에 둔다. 키는 화면으로 돌려보내지 않는다.
 const stateFile = () => join(dirname(keyFile), "screener-state.json");
 const screenerOf = (keys) => (keys.screener && typeof keys.screener === "object" ? keys.screener : {});
+// 장부(보유·주문 정보)는 깨지면 실계좌 포지션을 잃으므로 임시 파일에 쓰고 바꿔 끼우며, 직전 것을 .bak으로 둔다.
+// 읽지 못하면 빈 장부로 다시 시작하지 않고 멈춘 뒤 한 번 알린다.
+let stateAlarm = false;
 async function loadScreenerState() {
-  try {
-    return JSON.parse(await readFile(stateFile(), "utf8"));
-  } catch {
-    return {};
+  const file = stateFile();
+  let firstError = null;
+  for (const path of [file, `${file}.bak`]) {
+    try {
+      const state = JSON.parse(await readFile(path, "utf8"));
+      if (path !== file) console.error("장부 파일을 못 읽어 백업으로 읽었습니다:", firstError?.message);
+      return state;
+    } catch (error) {
+      firstError ??= error;
+    }
   }
+  if (firstError?.code === "ENOENT" && !existsSync(`${file}.bak`)) return {}; // 처음 켬
+  if (!stateAlarm) {
+    stateAlarm = true;
+    screenerBroadcast("ChartDesk 장부 파일 오류", `screener-state.json을 읽지 못해 신호 처리와 자동매매를 멈췄습니다(${firstError?.message}). 거래소에 걸린 손절·익절은 그대로 작동합니다. 파일을 확인해 주세요.`).catch(() => {});
+  }
+  throw new Error(`장부 파일을 읽지 못했습니다: ${firstError?.message}`);
+}
+async function saveScreenerState(state) {
+  const file = stateFile(), temp = `${file}.tmp`;
+  await writeFile(temp, JSON.stringify(state, null, 2));
+  if (existsSync(file)) await copyFile(file, `${file}.bak`);
+  await rename(temp, file);
+  stateAlarm = false;
 }
 let notifyLocal = null;
 let renderImage = null;
 const screener = createScreener({
   settings: async () => screenerOf(await readKeys()),
   loadState: loadScreenerState,
-  saveState: (state) => writeFile(stateFile(), JSON.stringify(state, null, 2)),
+  saveState: saveScreenerState,
   broadcast: (title, body, photos) => screenerBroadcast(title, body, photos),
   notifyLocal: (title, body) => notifyLocal?.(title, body),
   // 데스크톱 앱에서만 SVG를 PNG로 바꿀 수 있다. 브라우저용 node 실행에서는 사진 없이 글만 보낸다.
@@ -824,6 +861,8 @@ async function screenerStatus(config) {
     liveTrading: Boolean(config.liveTrading),
     okxTrade: { connected: Boolean(config.okxTrade?.key), hint: hint(config.okxTrade?.key) },
     liveLimits: LIVE_LIMITS,
+    // 실계좌로 주문해 둔 장부 항목 수(주식·코인 보유와 대기 지정가). 자동매매를 꺼도 0보다 크면 정리할 것이 남아 있다.
+    livePositions: [...(state.positions ?? []), ...(state.coin?.positions ?? []), ...(state.coin?.pending ?? [])].filter((p) => p.demo?.acct === "live" || p.added?.demo?.acct === "live").length,
     exposure: typeof config.exposure === "number" ? config.exposure : "full",
     exposures: EXPOSURES,
     lastDay: state.lastDay ?? null,

@@ -281,7 +281,7 @@ test('실계좌 자산을 알면 진입 금액·수량과 내 계좌를 적고, 
 
 // ---------- 실계좌 자동매매 ----------
 // OKX 흉내: 주소별로 답하고, 보낸 요청을 남긴다.
-function fakeOkx(t, { perm = 'read_only,trade', equity = 1000, realized = [], orders = [] } = {}) {
+function fakeOkx(t, { perm = 'read_only,trade', equity = 1000, realized = [], orders = [], pending = [], positions = [], orderError = null } = {}) {
 	const calls = [];
 	t.mock.method(globalThis, 'fetch', async (url, init = {}) => {
 		const u = new URL(url), path = u.pathname;
@@ -292,7 +292,10 @@ function fakeOkx(t, { perm = 'read_only,trade', equity = 1000, realized = [], or
 			: path.endsWith('/public/instruments') ? [{ instId: u.searchParams.get('instId'), ctVal: '1', lotSz: '0.01', minSz: '0.01', tickSz: '0.01', lever: '20' }]
 			: path.endsWith('/orders-history') ? orders
 			: path.endsWith('/trade/order') ? [{ ordId: 'o1' }]
+			: path.endsWith('/orders-algo-pending') ? (u.searchParams.get('ordType').includes('conditional') ? pending : [])
+			: path.endsWith('/account/positions') ? positions
 			: [];
+		if (orderError && path.endsWith('/trade/order') && init.method === 'POST') return new Response(JSON.stringify({ code: '1', msg: '', data: [{ sCode: '50001', sMsg: orderError }] }));
 		return new Response(JSON.stringify({ code: '0', data }));
 	});
 	return calls;
@@ -423,4 +426,42 @@ test('정기 브리핑은 한국 시간 8시·20시 칸마다 한 번이고, 보
 		'📊 오늘 확정 -5.00 USDT · 누적 확정 +12.50 USDT',
 	]);
 	assert.deepEqual(briefing({ equity: 10, available: 10, positions: [] }), ['💼 자산 10.00 USDT · 주문 가능 10.00 USDT', '📦 보유 없음']);
+});
+
+test('매도: 거래소 손절·익절이 이미 체결됐으면 또 팔지 않고, 주문이 실패하고 포지션이 남아 있으면 장부에 남긴다', async (t) => {
+	const { desk, stockOrders, presetOf } = await import('../screener.mjs');
+	const config = { preset: 'balanced', liveTrading: true, okxTrade: key };
+	const exit = () => ({ sym: 'NVDA', kind: 'ibs', demo: { sz: '1.00', tag: 'cdabc', acct: 'live', guarded: true } });
+	const sell = (calls) => calls.filter((c) => c.path.endsWith('/trade/order') && c.method === 'POST');
+
+	let calls = fakeOkx(t); // 걸어 둔 익절이 안 보임 = 거래소가 이미 정리
+	let x = exit();
+	await stockOrders(desk(config, presetOf(config)), { exits: [x], entries: [] });
+	assert.equal(sell(calls).length, 0);
+	assert.equal(x.closeFailed, undefined);
+
+	t.mock.restoreAll();
+	calls = fakeOkx(t, { pending: [{ algoId: 'a1', algoClOrdId: 'cdabc' }], orderError: 'Service temporarily unavailable', positions: [{ instId: 'NVDA-USDT-SWAP', pos: '1' }] });
+	x = exit();
+	await stockOrders(desk(config, presetOf(config)), { exits: [x], entries: [] });
+	assert.equal(sell(calls).length, 1);
+	assert.equal(x.closeFailed, true);
+	assert.ok(!calls.some((c) => c.path.endsWith('/cancel-algos'))); // 못 팔았으니 익절 주문도 그대로 둔다
+
+	t.mock.restoreAll();
+	calls = fakeOkx(t, { pending: [{ algoId: 'a1', algoClOrdId: 'cdabc' }] });
+	x = exit();
+	await stockOrders(desk(config, presetOf(config)), { exits: [x], entries: [] });
+	assert.equal(sell(calls)[0].body.reduceOnly, true);
+	assert.equal(x.closeFailed, undefined);
+	assert.deepEqual(calls.find((c) => c.path.endsWith('/cancel-algos')).body, [{ algoId: 'a1', instId: 'NVDA-USDT-SWAP' }]);
+});
+
+test('알림 글은 줄 경계에서 나눠 모두 보낸다', async () => {
+	const { chunks } = await import('../server.mjs');
+	const text = Array.from({ length: 300 }, (_, i) => `줄 ${i} ${'x'.repeat(20)}`).join('\n');
+	const parts = chunks(text, 4000);
+	assert.ok(parts.length > 1 && parts.every((p) => p.length <= 4000));
+	assert.equal(parts.join('\n'), text);
+	assert.deepEqual(chunks('a'.repeat(9000), 4000).map((p) => p.length), [4000, 4000, 1000]);
 });

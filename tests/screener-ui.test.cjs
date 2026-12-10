@@ -27,6 +27,7 @@ const toggle = (box, label) => find(box, node => node.tag === 'label' && node.ch
 function setup({ platform, native, missing, connected = false, tradeConnected = false, liveTrading = false, readAccount = { connected: false }, confirm = () => true } = {}) {
 	const calls = [];
 	const state = {
+		livePositions: 0, lastRun: null,
 		okxTrade: { connected: tradeConnected, hint: tradeConnected ? '…7788' : '' }, liveTrading, liveLimits: { maxEntry: 0.35, dailyLoss: 0.1 },
 		exposure: 'full', exposures: [
 			{ value: 'full', name: '원 전략 그대로', note: '추천은 3.2배 · 백테스트 연 62% · 최대 낙폭 −33%' },
@@ -71,11 +72,11 @@ function setup({ platform, native, missing, connected = false, tradeConnected = 
 					break;
 				case 'live/stop':
 					state.liveTrading = false;
+					if (body.closeAll) state.livePositions = 0;
 					result = { ...state, lines: ['자동매매 중지', body.closeAll ? '포지션 정리' : '포지션 유지'] };
 					break;
 				case 'run':
 					result = app.result;
-					if (result.stocks.fresh) state.lastReport = result.stocks.report;
 					break;
 				default: throw new Error(`없는 경로 ${ route }`);
 			}
@@ -90,7 +91,7 @@ test('신호 스크리너에 보유·대기와 최근 50건, 지난 보고서를
 	const { box, calls } = setup({ connected: true });
 	await tick();
 	assert.equal(box.hidden, false);
-	for (const title of ['주식 보유 (1)', '코인 보유 (1)', '코인 대기 (1)', '최근 기록 (50)', 'AMD · IBS 눌림', 'ETH · ICT 롱',
+	for (const title of ['주식 보유(전략 장부) (1)', '코인 보유(전략 장부) (1)', '코인 대기 (1)', '최근 기록 (50)', 'AMD · IBS 눌림', 'ETH · ICT 롱',
 		'BTC · ICT 숏', '저장된 주식 보고서', '저장된 코인 보고서', '…1234', '모의 계좌 자산 12,345.67 USDT']) named(box, title);
 	const records = all(box, n => n.tag === 'li' && n.children[0].textContent.startsWith('종목'));
 	assert.equal(records.length, 50);
@@ -192,23 +193,63 @@ test('키 검증 오류를 그대로 표시하고 실패한 설정은 서버 값
 	assert.equal(enabled.checked, false);
 });
 
-test('지금 확인은 두 시장의 여러 줄 결과를 보여 주고 새 마감이 있을 때 보유 상태를 다시 읽는다', async () => {
+test('지금 확인은 두 시장의 미리보기와 주문 없음 안내를 표시한다', async () => {
 	const app = setup();
 	await tick();
-	const run = named(app.box, '지금 확인');
+	const run = named(app.box, '지금 확인(미리보기)');
 	await run.emit('click');
 	assert.equal(named(app.box, '주식\n미리보기').tag, 'pre');
 	named(app.box, '코인 미리보기');
 	named(app.box, '저장된 주식 보고서');
 	assert.deepEqual(app.calls.map(c => c.route), ['status', 'run']);
 	assert.equal(app.calls[1].options.method, 'POST');
-	app.result.stocks = { fresh: true, report: '새 주식 보고서\n둘째 줄' };
-	app.state.positions = [];
-	await run.emit('click');
-	assert.equal(all(app.box, n => n.textContent === app.result.stocks.report).length, 2);
+	named(app.box, '미리보기(주문 없음)');
 	assert.equal(named(app.box, '코인\n미리보기').tag, 'pre');
-	named(app.box, '주식 보유 (0)');
-	assert.equal(app.calls.at(-1).route, 'status');
+});
+
+test('주식·코인 보유 줄에 주문 계좌를 표시하고 실계좌 배지를 강조한다', async () => {
+	const { box, state } = setup();
+	for (const book of [state, state.coin]) {
+		const [signal] = book.positions;
+		book.positions.push({ ...signal, sym: 'LIVE', demo: { acct: 'live' } }, { ...signal, sym: 'DEMO', demo: { acct: 'demo' } });
+	}
+	await tick();
+	for (const market of ['주식', '코인']) {
+		const group = find(box, n => n.tag === 'details' && n.children[0].textContent === market + ' 보유(전략 장부) (3)');
+		const rows = all(group, n => n.tag === 'li');
+		named(rows[0], '신호만');
+		assert.notEqual(named(rows[1], '실계좌').className, named(rows[2], '모의').className);
+	}
+	named(box, '거래 키 없음 · 실계좌 포지션 0개 · 마지막 확인 아직 없음');
+});
+
+test('자동매매를 멈춰도 남은 실계좌 포지션 수와 정리 버튼을 표시한다', async () => {
+	let approved = false;
+	const { box, state, calls } = setup({ tradeConnected: true, liveTrading: true, confirm: prompt => {
+		assert.equal(prompt, '실계좌에 남은 앱 포지션 2개를 시장가로 정리할까요?');
+		return approved;
+	} });
+	state.livePositions = 2;
+	state.lastRun = Date.parse('2026-12-10T11:40:00Z');
+	await tick();
+	const summary = box.children[1];
+	assert.match(summary.textContent, /^실계좌 자동매매 켜짐 · 실계좌 포지션 2개 · 마지막 확인 12\D+10\D+20:40$/);
+	const stop = named(box, '자동매매 멈춤');
+	const close = named(box, '멈추고 실계좌 포지션 정리');
+	const row = find(box, n => n.children.includes(close));
+	await stop.emit('click');
+	assert.match(summary.textContent, /^실계좌 자동매매 꺼짐 · 실계좌 포지션 2개/);
+	assert.equal(stop.hidden, true);
+	assert.equal(row.hidden, false);
+	assert.ok(!close.hidden);
+	await close.emit('click');
+	assert.deepEqual(calls.map(c => c.body), [undefined, { closeAll: false }]);
+	approved = true;
+	await close.emit('click');
+	assert.equal(calls.at(-1).route, 'live/stop');
+	assert.equal(calls.at(-1).options.method, 'POST');
+	assert.deepEqual(calls.at(-1).body, { closeAll: true });
+	assert.equal(row.hidden, true);
 });
 
 test('안드로이드에서는 요청 없이 숨기고 status 404에서도 섹션을 숨긴다', async () => {
