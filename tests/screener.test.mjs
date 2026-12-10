@@ -402,3 +402,25 @@ test('체결 알림은 진입·손절·익절·신호 청산을 구분하고 수
 	const third = await newFills(key, second.mark);
 	assert.equal(third.lines.length, 0);
 });
+
+test('정기 브리핑은 한국 시간 8시·20시 칸마다 한 번이고, 보유·평가손익·전략·가상 보유를 적는다', async () => {
+	const { briefSlot, briefing } = await import('../screener.mjs');
+	const kst = (h, m = 0) => Date.UTC(2026, 11, 10, h - 9, m);
+	assert.equal(briefSlot(kst(7, 59)), null);
+	assert.equal(briefSlot(kst(8)), '2026-12-10 8시');
+	assert.equal(briefSlot(kst(19, 59)), '2026-12-10 8시');
+	assert.equal(briefSlot(kst(23)), '2026-12-10 20시');
+	const lines = briefing(
+		{ equity: 1000, available: 600, positions: [{ instId: 'NVDA-USDT-SWAP', pos: 1, avgPx: 150, markPx: 153, upl: 3, lever: 2 }, { instId: 'BTC-USDT-SWAP', pos: -0.01, avgPx: 90000, markPx: 91800, upl: -18, lever: 4 }] },
+		{ labels: { 'NVDA-USDT-SWAP': 'IBS 눌림' }, paper: [{ sym: 'PLTR', name: '50일선 추세' }], today: -5, total: 12.5 },
+	);
+	assert.deepEqual(lines, [
+		'💼 자산 1000.00 USDT · 주문 가능 600.00 USDT',
+		'📦 보유 2종목 · 평가손익 -15.00 USDT',
+		'· NVDA 롱 150.00 → 153.00 (+2.0%) · +3.00 USDT · 2배 · IBS 눌림',
+		'· BTC 숏 90,000 → 91,800 (-2.0%) · -18.00 USDT · 4배',
+		'📝 신호만 있고 실주문 없는 보유: PLTR(50일선 추세)',
+		'📊 오늘 확정 -5.00 USDT · 누적 확정 +12.50 USDT',
+	]);
+	assert.deepEqual(briefing({ equity: 10, available: 10, positions: [] }), ['💼 자산 10.00 USDT · 주문 가능 10.00 USDT', '📦 보유 없음']);
+});

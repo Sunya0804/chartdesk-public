@@ -5,7 +5,7 @@
 // 안드로이드 앱(android/.../Screener.java)이 같은 규칙을 Java로 옮겨 쓴다. 규칙을 바꾸면 둘 다 고친다.
 import { createHmac } from "node:crypto";
 import { fmtPrice, signalChartSvg } from "./signal-chart.mjs";
-import { BAR, COINS, ICT_COINS, amountLine, atrOf, coinChartSvg, evaluateCoins, formatCoinReport, loadCoin, loadMinutes, openFromEntry, watchCoins } from "./screener-coins.mjs";
+import { BAR, COINS, COIN_RULES, ICT_COINS, amountLine, atrOf, coinChartSvg, evaluateCoins, formatCoinReport, loadCoin, loadMinutes, openFromEntry, watchCoins } from "./screener-coins.mjs";
 
 export const SECTORS = {
   반도체: ["NVDA", "AMD", "AVGO", "TSM", "MU", "QCOM", "INTC", "AMAT", "LRCX", "ASML"],
@@ -317,7 +317,7 @@ export async function readAccount(credentials, now = Date.now()) {
   const value = {
     equity: Number(usdt?.eq ?? 0),
     available: Number(usdt?.availBal ?? 0),
-    positions: positions.filter((p) => Number(p.pos)).map((p) => ({ instId: p.instId, pos: Number(p.pos), avgPx: Number(p.avgPx), upl: Number(p.upl), lever: Number(p.lever) })),
+    positions: positions.filter((p) => Number(p.pos)).map((p) => ({ instId: p.instId, pos: Number(p.pos), avgPx: Number(p.avgPx), upl: Number(p.upl), lever: Number(p.lever), ...(p.markPx ? { markPx: Number(p.markPx) } : {}), ...(p.posSide ? { posSide: p.posSide } : {}) })),
   };
   accountCache = { key: credentials.key, at: now, value };
   return value;
@@ -547,6 +547,36 @@ export async function fillLine(order) {
   return { net, line: `${net < 0 ? "🛑" : "💰"} ${kind} 체결 · ${sym} ${+qty.toPrecision(6)} @ ${fmt(px)} · ${signed(net)} USDT (${pct(cost > 0 ? pnl / cost : 0)})` };
 }
 
+// ---------- 정기 현황 브리핑 ----------
+// 한국 시간 8시(미국 장 마감 주문 뒤)와 20시에 실계좌 보유·평가손익을 보낸다.
+export const BRIEF_HOURS = [8, 20];
+
+/** 지금 보낼 브리핑 칸('2026-12-10 20시'), 아직 첫 시각 전이면 null. */
+export function briefSlot(now = Date.now()) {
+  const kst = new Date(now + 9 * 3_600_000), hour = BRIEF_HOURS.filter((h) => kst.getUTCHours() >= h).at(-1);
+  return hour === undefined ? null : `${kst.toISOString().slice(0, 10)} ${hour}시`;
+}
+
+/**
+ * 브리핑 본문. account: readAccount 결과, labels: instId → 전략 이름, paper: 신호만 있고 실주문이 없는 보유(sym·전략),
+ * today: 오늘 확정 손익(null이면 못 읽음), total: 체결 알림이 센 누적 확정 손익.
+ */
+export function briefing(account, { labels = {}, paper = [], today = null, total = null } = {}) {
+  const held = account.positions, upl = held.reduce((sum, p) => sum + p.upl, 0);
+  const lines = [`💼 자산 ${account.equity.toFixed(2)} USDT · 주문 가능 ${account.available.toFixed(2)} USDT`];
+  lines.push(held.length ? `📦 보유 ${held.length}종목 · 평가손익 ${signed(upl)} USDT` : "📦 보유 없음");
+  for (const p of held) {
+    const short = p.posSide === "short" || p.pos < 0, sym = p.instId.replace(/-USDT-SWAP$/, "");
+    const move = p.markPx && p.avgPx ? (p.markPx / p.avgPx - 1) * (short ? -1 : 1) : null;
+    const price = p.markPx ? `${fmt(p.avgPx)} → ${fmt(p.markPx)}${move === null ? "" : ` (${pct(move)})`}` : `@ ${fmt(p.avgPx)}`;
+    lines.push(`· ${sym} ${short ? "숏" : "롱"} ${price} · ${signed(p.upl)} USDT${p.lever ? ` · ${p.lever}배` : ""}${labels[p.instId] ? ` · ${labels[p.instId]}` : ""}`);
+  }
+  if (paper.length) lines.push(`📝 신호만 있고 실주문 없는 보유: ${paper.map((p) => `${p.sym}(${p.name})`).join(", ")}`);
+  const sums = [today === null ? null : `오늘 확정 ${signed(today)} USDT`, total === null ? null : `누적 확정 ${signed(total)} USDT`].filter(Boolean);
+  if (sums.length) lines.push(`📊 ${sums.join(" · ")}`);
+  return lines;
+}
+
 /**
  * 계좌 하나의 새 체결(스크리너 종목만)을 찾는다. mark: { since, seen: [ordId], total } (처음이면 지금부터 센다).
  * orders-history는 최근 7일·생성 시각 순이라 오래 걸려 있던 지정가도 잡히도록 날짜로 거르지 않고 ordId로 중복을 뺀다.
@@ -737,6 +767,26 @@ export function createScreener({ settings, loadState, saveState, broadcast, noti
     if (changed) await saveState({ ...(await loadState()), fills: marks });
   }
 
+  /** 정해진 시각마다 실계좌 현황을 한 번 보낸다. 거래 키가 없으면 보내지 않는다. */
+  async function brief(now = Date.now()) {
+    const slot = briefSlot(now), state = await loadState();
+    if (!slot || state.briefed === slot) return;
+    const config = await settings(), creds = liveCreds(config.okxTrade);
+    if (!creds) return;
+    const account = await readAccount(creds, now);
+    const labels = {}, paper = [];
+    for (const p of state.positions ?? []) {
+      const name = STRATEGIES[p.kind]?.name ?? p.kind;
+      if (p.demo?.acct === "live") labels[instId(p.sym)] = name;
+      else paper.push({ sym: p.sym, name });
+    }
+    for (const p of state.coin?.positions ?? []) if (p.demo?.acct === "live") labels[instId(p.sym)] = `코인 ${COIN_RULES[p.kind]?.name ?? p.kind}`;
+    const today = await realizedToday(creds, now).catch(() => null);
+    const lines = briefing(account, { labels, paper, today, total: state.fills?.live?.total ?? null });
+    await saveState({ ...(await loadState()), briefed: slot });
+    await broadcast(`ChartDesk 실계좌 현황 · ${slot.slice(5).replace("-", "/")}${config.liveTrading ? "" : " (자동매매 꺼짐)"}`, lines.join("\n"));
+  }
+
   /** 실계좌 자동매매를 멈출 때 closeAll이면 실계좌로 연 우리 포지션을 시장가로 정리하고 대기 지정가를 지운다. */
   const stopLive = ({ closeAll = false } = {}) => serial(async () => {
     if (!closeAll) return [];
@@ -775,6 +825,7 @@ export function createScreener({ settings, loadState, saveState, broadcast, noti
       await serial(() => coins({ manual: false }));
       await serial(watch);
       await serial(fills);
+      await serial(brief).catch((error) => console.error("현황 브리핑:", error?.message ?? error));
       // 야후는 5분에 한 번만 묻는다.
       if (Date.now() - lastStockCheck >= 5 * 60_000) {
         lastStockCheck = Date.now();
@@ -800,5 +851,5 @@ export function createScreener({ settings, loadState, saveState, broadcast, noti
     setInterval(tick, 60_000).unref?.();
   }
 
-  return { run, tick, start, announce, stopLive, fills };
+  return { run, tick, start, announce, stopLive, fills, brief };
 }
