@@ -158,7 +158,7 @@ test('브리핑: 실계좌 포지션마다 거래소 손절 주문을 확인해 
 	const missing = await body('brief1', { pending: [{ algoId: 'a1', algoClOrdId: 'cdaaa' }] });
 	assert.match(missing, /⚠️ SOL 손절 주문 없음/);
 	assert.doesNotMatch(missing, /NVDA 손절 주문 없음|XRP 손절 주문 없음|보호 주문 \d+개 정상/); // XRP는 거래소에 없어 대조에서 알린다
-	assert.match(missing, /장부에만 있음: XRP/);
+	assert.match(missing, /장부·거래소 대조: 일치 \(2종목\)/); // XRP는 거래소 수량·예약 주문이 없어 장부에서 닫힌다(tests/reconcile.test.mjs)
 	assert.match(missing, /📉 고점 1000\.00 USDT 대비 −0\.0% \(차단 한도 −35%\)/);
 	assert.match(await body('brief2', { pending: [{ algoId: 'a1', algoClOrdId: 'cdaaa' }, { algoId: 'a2', algoClOrdId: 'cdbbbt' }] }), /🛡 보호 주문 2개 정상/);
 	const failed = await body('brief3', { pendingError: 'Service temporarily unavailable' });

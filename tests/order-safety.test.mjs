@@ -192,7 +192,7 @@ test('매도에 실패한 포지션은 pendingExit로 남고, 다음 마감에 �
 
 	// pendingExit가 없으면 같은 포지션은 그대로 보유한다(강제 청산이 pendingExit 때문임을 확인).
 	t.mock.restoreAll();
-	world = fakeWorld(t);
+	world = fakeWorld(t, { positions: [{ instId: 'AAPL-USDT-SWAP', pos: '1' }] }); // 거래소에 실제로 남아 있어야 closedSync가 장부를 닫지 않는다
 	box.state = { ...box.state, lastDay: yesterday(), ordering: undefined, positions: [heldIbs()] };
 	await box.screener.run();
 	assert.equal(posts(world, true).length, 0);
@@ -203,7 +203,7 @@ test('주문이 성공할 때마다 장부를 저장해, 마지막 저장 전에
 	const closes = daily();
 	const first = heldIbs({ day: dayOf(closes[214].time), held: 4 });
 	const second = heldIbs({ sym: 'MSFT', day: dayOf(closes[214].time), held: 4, demo: { sz: '2.00', tag: 'cdmsf', acct: 'live' } });
-	const world = fakeWorld(t);
+	const world = fakeWorld(t, { positions: [{ instId: 'AAPL-USDT-SWAP', pos: '1' }, { instId: 'MSFT-USDT-SWAP', pos: '2' }] });
 	const box = harness({ enabled: true, ...live }, { lastDay: yesterday(), positions: [first, second] });
 	await box.screener.run();
 	assert.equal(posts(world, true).length, 2);

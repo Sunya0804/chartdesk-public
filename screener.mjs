@@ -845,6 +845,27 @@ async function loadCoins(now) {
   return { series, failed };
 }
 
+// ---------- 장부 ↔ 거래소 대조 ----------
+const symOf = (id) => id.replace(/-USDT-SWAP$/, "");
+/** 거래소의 실제 포지션(거래 키로 읽는다). size: instId → 수량 합, notional: 명목 합(USDT). */
+async function exchangeOf(credentials) {
+  const size = new Map();
+  let notional = 0;
+  for (const p of await okx(credentials, "GET", "/api/v5/account/positions?instType=SWAP")) {
+    const pos = Math.abs(Number(p.pos || 0));
+    if (!pos) continue;
+    size.set(p.instId, (size.get(p.instId) ?? 0) + pos);
+    notional += Math.abs(Number(p.notionalUsd)) || pos * Number(p.markPx || p.avgPx) * Number((await instrument(symOf(p.instId))).ctVal);
+  }
+  return { size, notional };
+}
+/** 실계좌 장부와 거래소 포지션(instId 목록)의 차이. 장부에만 있으면 거래소가 이미 정리했을 수 있고, 거래소에만 있으면 직접 매매했거나 장부가 놓친 것이다. */
+export function ledgerDiff(state, ids) {
+  const ledger = new Set([...(state.positions ?? []), ...(state.coin?.positions ?? [])].filter((p) => p.demo?.acct === "live" || p.added?.demo?.acct === "live").map((p) => instId(p.sym)));
+  const exchange = new Set(ids);
+  return { ledger, exchange, onlyLedger: [...ledger].filter((id) => !exchange.has(id)).map(symOf), onlyExchange: [...exchange].filter((id) => !ledger.has(id)).map(symOf) };
+}
+
 /**
  * settings(): { enabled, preset, demoTrading, okx: 모의 키, liveTrading, okxTrade: 실계좌 거래 키, okxRead: 실계좌 읽기 키 }
  * loadState()/saveState(state): { lastDay, lastRun, positions, history, lastReport, coin: { lastBar, positions, pending, lastReport } }
@@ -898,6 +919,143 @@ export function createScreener({ settings, loadState, saveState, broadcast, noti
   }
   const journalOf = (state, rows) => [...(state.journal ?? []), ...rows].slice(-200);
 
+  const orderOf = (credentials, o) => okx(credentials, "GET", `/api/v5/trade/order?instId=${instId(o.sym)}&ordId=${o.demo.ordId}`).then(([order]) => order);
+  /** 손절이 거래소에 안 걸려 있으면 따로 건다(restop은 롱 전용). */
+  async function protect(t, o) {
+    if ((await t.pendingOf(o.sym, o.demo)).length) return true;
+    if (o.dir < 0) throw new Error("숏 손절은 자동으로 걸지 못합니다. OKX에서 직접 거세요");
+    await t.restop({ sym: o.sym, demo: o.demo, stop: o.stop });
+    o.demo.guarded = true;
+    return true;
+  }
+
+  /**
+   * 지정가 대기 주문의 거래소 상태(evaluateCoins의 orders). 부분 체결이면 나머지를 취소하고 체결분만 보유로 넘긴다(demo.sz = 체결 수량, 손절 없으면 따로).
+   * 상태를 못 읽거나 나머지 취소에 실패하면 이번 봉은 대기로 둔다.
+   */
+  async function pendingSync(d, pending = []) {
+    const orders = new Map();
+    for (const o of pending) {
+      const acct = o.demo?.acct ?? "demo", credentials = o.demo?.ordId ? d.creds[acct] : null;
+      if (!credentials) continue;
+      const status = { state: "live" };
+      try {
+        let order = await orderOf(credentials, o);
+        const t = await d.usable(acct);
+        if (order?.state === "partially_filled" && t && (await t.attempt(`부분 체결 ${o.sym} 나머지 취소`, () => t.cancel(o)))) order = await orderOf(credentials, o);
+        const part = order?.state === "canceled" && Number(order.accFillSz) > 0;
+        if (order?.state === "filled" || part) {
+          o.demo.sz = order.accFillSz;
+          Object.assign(status, { state: "filled", px: Number(order.avgPx) || undefined });
+          if (part && t) await t.attempt(`부분 체결 ${o.sym} ${order.accFillSz}계약만 보유 · 손절 확인`, () => protect(t, o));
+        } else if (order?.state === "canceled") status.state = "canceled";
+      } catch (error) {
+        console.error("지정가 상태:", o.sym, error?.message ?? error);
+      }
+      orders.set(o.demo.ordId, status);
+    }
+    return orders;
+  }
+
+  /** 방금 취소한 지정가에 체결분이 있으면(취소 직전 체결) 버리지 않고 보유로 적는다. */
+  async function cancelledFills(d, result) {
+    for (const c of [...result.cancels]) {
+      const acct = c.demo?.acct ?? "demo", t = c.demo?.ordId && !c.cancelFailed && d.creds[acct] ? await d.usable(acct) : null;
+      const order = t ? await orderOf(d.creds[acct], c).catch(() => null) : null;
+      if (!(Number(order?.accFillSz) > 0)) continue;
+      const entry = Number(order.avgPx) || c.entry;
+      const position = { sym: c.sym, kind: c.kind, dir: c.dir, entry, stop: c.stop, risk: Math.abs(entry - c.stop), best: entry, held: 0, lastBar: result.last, opened: result.last, atr: c.atr, demo: { ...c.demo, sz: order.accFillSz } };
+      await t.attempt(`취소한 ${c.sym} 지정가의 체결분 ${order.accFillSz}계약 보유 · 손절 확인`, () => protect(t, position));
+      result.cancels.splice(result.cancels.indexOf(c), 1);
+      result.fills.push(position);
+      result.keep.push(position);
+    }
+  }
+
+  /**
+   * 거래소가 손절·익절로 이미 닫은 포지션을 장부에서 닫는다(state를 그 자리에서 고치고 저장). 거래소 수량이 0이고 우리 예약 주문도 없을 때만.
+   * 수량·예약 주문을 못 읽으면 건드리지 않는다. 던지지 않는다.
+   */
+  async function closedSync(d, state) {
+    try {
+      const snaps = {}, lines = [];
+      const gone = async (sym, demo) => {
+        const acct = demo.acct ?? "demo", t = d.creds[acct] ? await d.usable(acct) : null;
+        if (!t) return false;
+        snaps[acct] ??= exchangeOf(d.creds[acct]);
+        if ((await snaps[acct]).size.get(instId(sym)) || (await t.pendingOf(sym, demo)).length) return false;
+        // 지정가 진입이 아직 체결 전이면 닫힌 게 아니다(예전 장부가 바이낸스 봉만 보고 보유로 옮긴 경우).
+        return !demo.ordId || !["live", "partially_filled"].includes(await orderOf(d.creds[acct], { sym, demo }).then((order) => order?.state, () => null));
+      };
+      for (const [list, coin] of [[state.positions ?? [], false], [state.coin?.positions ?? [], true]]) {
+        for (const p of [...list]) {
+          const demos = [p.demo, p.added?.demo].filter((x) => x?.sz);
+          let all = demos.length > 0;
+          try {
+            for (const demo of demos) all &&= await gone(p.sym, demo);
+          } catch {
+            all = false; // 못 읽으면 그대로 둔다
+          }
+          if (!all) continue;
+          const acct = demos[0].acct ?? "demo", when = new Date().toISOString();
+          const last = await okx(d.creds[acct], "GET", `/api/v5/account/positions-history?instType=SWAP&instId=${instId(p.sym)}&limit=1`).then(([h]) => Number(h?.closeAvgPx), () => NaN);
+          // 청산가를 못 읽으면 걸어 둔 손절가로 어림한다.
+          const exit = last > 0 ? last : p.demo?.stop ?? p.stop ?? p.entry, ret = (p.dir ?? 1) * (exit / p.entry - 1);
+          list.splice(list.indexOf(p), 1);
+          const row = coin ? { sym: p.sym, kind: p.kind, coin: true, day: new Date(p.opened * 1000).toISOString(), exitDay: when } : { sym: p.sym, kind: p.kind, day: p.day, exitDay: when.slice(0, 10) };
+          state.history = [...(state.history ?? []), { ...row, entry: p.entry, exit, ret, why: "거래소 체결" }].slice(-300);
+          lines.push(`🧹 ${acct === "live" ? "실계좌" : "모의"} ${p.sym} ${(coin ? COIN_RULES : STRATEGIES)[p.kind]?.name ?? p.kind} · 거래소 손절·익절로 정리됨 · ${fmt(exit)} (${pct(ret)}) · 장부에서 닫았습니다`);
+        }
+      }
+      if (!lines.length) return;
+      await saveState(state);
+      await Promise.resolve(broadcast("ChartDesk 장부 정리", lines.join("\n"))).catch(() => {});
+    } catch (error) {
+      console.error("장부 정리:", error?.message ?? error);
+    }
+  }
+
+  /**
+   * 마지막 방어선: 실계좌 새 진입 직전에 거래소의 실제 포지션을 본다. 넣어도 되는 진입만 돌려주고, 막은 진입은 이유를 d.notes(신호 처리 내역)와 알림 줄에 적는다.
+   * 명목 합이 자산 × (노출 배수 + 0.5)를 넘으면 모두, 진입할 종목에 장부에 없는 포지션이 있으면 그 종목만 막는다. 포지션을 못 읽어도 막는다.
+   */
+  async function gate(d, state, config, entries) {
+    const t = d.active === "live" && entries.length ? await d.usable("live") : null;
+    if (!t) return entries;
+    const skip = (list, reason, line) => (list.forEach((e) => d.notes.set(e, { result: "skipped", reason })), t.lines.push(line));
+    let held;
+    try {
+      held = await exchangeOf(d.creds.live);
+    } catch (error) {
+      skip(entries, "거래소 포지션 조회 실패", `실계좌 포지션을 못 읽어 새 진입을 건너뜁니다: ${error.message}`);
+      return [];
+    }
+    const times = exposureOf(presetOf(config)) + 0.5, cap = t.equity * times;
+    if (held.notional > cap) {
+      skip(entries, "거래소 노출 초과", `⚠️ 실계좌 실제 포지션 합 ${held.notional.toFixed(2)} USDT가 한도 ${cap.toFixed(2)} USDT(자산의 ${times.toFixed(1)}배)를 넘어 새 진입을 건너뜁니다. OKX에서 확인하세요`);
+      return [];
+    }
+    const { ledger } = ledgerDiff(state, []);
+    const stray = entries.filter((e) => held.size.has(instId(e.sym)) && !ledger.has(instId(e.sym)));
+    if (stray.length) skip(stray, "장부 밖 포지션", `⚠️ ${[...new Set(stray.map((e) => e.sym))].join(", ")}: 거래소에 장부에 없는 포지션이 있어 새 진입을 건너뜁니다. OKX에서 확인하세요`);
+    return entries.filter((e) => !stray.includes(e));
+  }
+
+  /** 앱 시작 때 한 번: 거래소가 닫은 포지션을 장부에서 정리하고, 실계좌 장부와 거래소가 그래도 다르면 알린다. */
+  const reconcile = () => serial(async () => {
+    const config = await settings(), credentials = liveCreds(config.okxTrade);
+    if (!credentials) return null;
+    const state = await loadState();
+    await closedSync(desk(config, presetOf(config)), state);
+    const diff = ledgerDiff(state, [...(await exchangeOf(credentials)).size.keys()]);
+    if (diff.onlyLedger.length || diff.onlyExchange.length) {
+      await broadcast("ChartDesk 시작 점검", ["🔎 앱 시작 · 실계좌 장부와 거래소가 다릅니다",
+        diff.onlyLedger.length ? `· 장부에만 있음: ${diff.onlyLedger.join(", ")} (예약 주문만 남았거나 조회가 덜 됨)` : null,
+        diff.onlyExchange.length ? `· 거래소에만 있음: ${diff.onlyExchange.join(", ")} (직접 매매했거나 앱이 모르는 포지션 · 이 종목은 새로 사지 않습니다)` : null].filter(Boolean).join("\n"));
+    }
+    return diff;
+  });
+
   async function stocks({ manual }) {
     const config = await settings();
     const state = await loadState();
@@ -913,13 +1071,14 @@ export function createScreener({ settings, loadState, saveState, broadcast, noti
       await saveState({ ...state, lastDay: session, lastRun: now, positions: [] });
       return { fresh: true, session, started: true };
     }
+    const guard = guardOf(config, state, now), d = desk(config, preset, guard);
+    if (!manual) await closedSync(d, state);
     const taken = preset.coin ? 0 : coinSlots(state);
     const [{ series, failed }, prices] = await Promise.all([loadAll(now), okxPrices()]);
     const result = forceExits(evaluate(series, state.positions ?? [], preset, session, taken), (p) => series[p.sym]?.at(-1)?.close);
     // 지금 확인(manual)은 주문 없이 미리보기만. 주문은 자동 확인만 낸다.
     if (manual || !fresh || !state.lastDay) return { fresh: false, session, preview: formatReport({ session, result, preset, prices, taken, account: await account(config) }), failed };
 
-    const guard = guardOf(config, state, now), d = desk(config, preset, guard);
     const stopLines = Object.fromEntries(result.holding.filter((h) => h.stopLine).map((h) => [h.sym, h.stopLine]));
     const lateHours = (now / 1000 - (spy.at(-1).time + 6.5 * 3600)) / 3600; // 일봉 시각은 09:30 개장, 정규장은 6시간 30분
     const late = lateHours > LATE.stockHours;
@@ -938,7 +1097,7 @@ export function createScreener({ settings, loadState, saveState, broadcast, noti
     // 주문이 성공할 때마다 장부를 저장한다. 마감 날짜(lastDay)는 그대로라, 여기서 앱이 끊기면 다음에 같은 마감을 다시 보되
     // 주문 정보(demo)는 남아 있고 새 매수는 '주문 중' 표시(cut)로 건너뛰며 못 끝낸 매도는 pendingExit로 다시 정리한다.
     d.checkpoint = () => Promise.resolve(saveState({ ...state, ordering, ...ledger(false) })).catch((error) => console.error("장부 중간 저장:", error?.message ?? error));
-    const demo = await stockOrders(d, { exits: result.exits, entries: late || cut ? [] : result.entries, keep: result.keep, stopLines, prices })
+    const demo = await stockOrders(d, { exits: result.exits, entries: late || cut ? [] : await gate(d, state, config, result.entries), keep: result.keep, stopLines, prices })
       .then(() => d.summary(), (error) => ({ lines: [`자동매매 오류: ${error.message}`] }));
     let report = formatReport({ session, result, preset, prices, demo, taken, account: await account(config) });
     if (cut && result.entries.length && d.active) report += "\n⚠️ 이 마감의 주문 처리가 지난번에 중간에 끊겨, 중복 주문을 막으려고 새 매수는 건너뜁니다. OKX에서 확인하세요.";
@@ -973,11 +1132,12 @@ export function createScreener({ settings, loadState, saveState, broadcast, noti
     const { series, failed } = await loadCoins(now);
     if (!series.BTC) throw new Error("BTC 4시간봉을 받지 못했습니다");
     const shared = !preset.coin, coinPreset = preset.coin ? { ...preset, ...preset.coin } : preset;
-    const result = forceExits(evaluateCoins(series, book, coinPreset.max, shared ? state.positions?.length ?? 0 : 0, coinPreset.pyramid ?? 0), (p) => series[p.sym]?.at(-1)?.close);
+    const guard = guardOf(config, state, now), d = desk(config, coinPreset, guard);
+    if (!manual) await closedSync(d, state);
+    const result = forceExits(evaluateCoins(series, book, coinPreset.max, shared ? state.positions?.length ?? 0 : 0, coinPreset.pyramid ?? 0, manual ? null : await pendingSync(d, book.pending)), (p) => series[p.sym]?.at(-1)?.close);
     const used = () => (shared ? state.positions?.length ?? 0 : 0) + result.keep.length + result.keep.filter((p) => p.added).length + result.waiting.length + result.entries.length;
     if (manual || !fresh || !book.lastBar) return { fresh: false, lastBar, preview: formatCoinReport(result, used(), preset, await account(config)), failed };
 
-    const guard = guardOf(config, state, now), d = desk(config, coinPreset, guard);
     const lateHours = (now / 1000 - (result.last + BAR)) / 3600;
     const late = lateHours > LATE.coinHours;
     const cut = state.ordering?.coin === result.last;
@@ -997,7 +1157,7 @@ export function createScreener({ settings, loadState, saveState, broadcast, noti
       const { history, ...rest } = ledger(false);
       return Promise.resolve(saveState({ ...state, ordering, coin: { ...book, ...rest }, history })).catch((error) => console.error("장부 중간 저장:", error?.message ?? error));
     };
-    const demo = await coinOrders(d, late || cut ? { ...result, entries: [], noAdds: true } : result).then(() => d.summary(), (error) => ({ lines: [`자동매매 오류: ${error.message}`] }));
+    const demo = await coinOrders(d, late || cut ? { ...result, entries: [], noAdds: true } : { ...result, entries: await gate(d, state, config, result.entries) }).then(() => cancelledFills(d, result)).then(() => d.summary(), (error) => ({ lines: [`자동매매 오류: ${error.message}`] }));
     const { history, ...rest } = ledger(true), unsold = unsoldOf(result.exits);
     const coin = { lastBar: result.last, ...rest };
     let report = formatCoinReport(result, used(), preset, await account(config));
@@ -1083,6 +1243,7 @@ export function createScreener({ settings, loadState, saveState, broadcast, noti
     const config = await settings(), creds = liveCreds(config.okxTrade);
     if (!creds) return force ? broadcast("ChartDesk 실계좌 현황", "실계좌 거래 키가 연결돼 있지 않습니다.") : undefined;
     const account = await readAccount(creds, now);
+    await closedSync(desk(config, presetOf(config)), state);
     const labels = {}, paper = [];
     for (const p of state.positions ?? []) {
       const name = STRATEGIES[p.kind]?.name ?? p.kind;
@@ -1093,10 +1254,7 @@ export function createScreener({ settings, loadState, saveState, broadcast, noti
     const today = await realizedToday(creds, now).catch(() => null);
     const lines = briefing(account, { labels, paper, today, total: state.fills?.live?.total ?? null });
     // 장부와 거래소 대조. 장부에만 있으면 거래소 손절·익절로 이미 정리됐을 수 있고, 거래소에만 있으면 직접 매매했거나 장부가 놓친 것이다.
-    const ledger = new Set([...(state.positions ?? []), ...(state.coin?.positions ?? [])].filter((p) => p.demo?.acct === "live" || p.added?.demo?.acct === "live").map((p) => instId(p.sym)));
-    const exchange = new Set(account.positions.map((p) => p.instId));
-    const short = (id) => id.replace(/-USDT-SWAP$/, "");
-    const onlyLedger = [...ledger].filter((id) => !exchange.has(id)).map(short), onlyExchange = [...exchange].filter((id) => !ledger.has(id)).map(short);
+    const { ledger, exchange, onlyLedger, onlyExchange } = ledgerDiff(state, account.positions.map((p) => p.instId));
     lines.push(onlyLedger.length || onlyExchange.length ? "🔎 장부·거래소 대조: 다름" : `🔎 장부·거래소 대조: 일치 (${ledger.size}종목)`);
     if (onlyLedger.length) lines.push(`· 장부에만 있음: ${onlyLedger.join(", ")} (거래소 손절·익절로 이미 정리됐을 수 있음)`);
     if (onlyExchange.length) lines.push(`· 거래소에만 있음: ${onlyExchange.join(", ")} (직접 매매했거나 앱이 모르는 포지션)`);
@@ -1215,10 +1373,11 @@ export function createScreener({ settings, loadState, saveState, broadcast, noti
 
   function start() {
     settings().then((config) => config.enabled && announce(true, "앱 시작")).catch(() => {});
+    reconcile().catch((error) => console.error("시작 대조:", error?.message ?? error)); // 첫 확인 전에 장부·거래소 대조
     setTimeout(tick, 30_000).unref?.();
     setInterval(tick, 60_000).unref?.();
   }
 
   // 밖에서 부르는 브리핑(/현황)·주간 보고도 장부를 쓰므로(낙폭 차단기·보낸 칸) 같은 줄에 세운다.
-  return { run, tick, start, announce, stopLive, fills, brief: (now, options) => serial(() => brief(now, options)), weekly: (now, options) => serial(() => weekly(now, options)), resetBreaker };
+  return { run, tick, start, announce, stopLive, fills, brief: (now, options) => serial(() => brief(now, options)), weekly: (now, options) => serial(() => weekly(now, options)), resetBreaker, reconcile };
 }

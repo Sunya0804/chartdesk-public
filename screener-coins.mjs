@@ -118,8 +118,10 @@ function step(position, bar, atr, first = false) {
  * max: 전체 자리 수, taken: 주식이 쓰는 자리(자리는 주식과 같이 쓴다).
  * pyramid: 불타기 ATR 배수(0이면 안 함). 롱이 진입가 + pyramid×ATR에 닿으면 같은 크기로 한 번 더 사고, 청산은 원래 포지션과 같이 한다.
  * 2020-06~2026-12 백테스트(bt/more.cjs)에서 1~3 ATR 모두 수익을 올렸고, 추가분도 자리 하나를 쓴다.
+ * orders: 거래소에 실제로 걸린 지정가의 상태(Map ordId → { state: "live"|"filled"|"canceled", px: 평균 체결가 }).
+ * 상태가 있는 대기 주문은 바이낸스 봉이 닿았는지가 아니라 거래소 체결을 따른다(없으면 예전처럼 봉으로만 본다).
  */
-export function evaluateCoins(series, book, max, taken = 0, pyramid = 0) {
+export function evaluateCoins(series, book, max, taken = 0, pyramid = 0, orders = null) {
   const exits = [], keep = [], fills = [], cancels = [], adds = [];
   const doubled = (list) => list.filter((p) => p.added).length;
   let free = max - taken - (book.positions?.length ?? 0) - (book.pending?.length ?? 0) - doubled(book.positions ?? []);
@@ -156,18 +158,23 @@ export function evaluateCoins(series, book, max, taken = 0, pyramid = 0) {
   const waiting = [];
   for (const original of book.pending ?? []) {
     const order = { ...original }, bars = series[order.sym], from = bars ? indexAfter(bars, order.lastBar) : -1;
+    const ex = orders?.get(order.demo?.ordId) ?? null, filled = ex?.state === "filled";
+    if (ex?.state === "canceled") {
+      cancels.push({ ...order, demo: undefined, why: "거래소에서 취소됨" }); // 이미 없는 주문이라 다시 취소하지 않게 주문 정보를 뗀다
+      continue;
+    }
     let settled = from < 0;
     if (settled) waiting.push(order);
     for (let k = from; !settled && k < bars.length; k++) {
-      const bar = bars[k], d = order.dir;
+      const bar = bars[k], d = order.dir, touched = d > 0 ? bar.low <= order.entry : bar.high >= order.entry;
       order.waited++;
       order.lastBar = bar.time;
-      if (d > 0 ? bar.high >= order.cancel : bar.low <= order.cancel) {
+      if (!filled && (d > 0 ? bar.high >= order.cancel : bar.low <= order.cancel)) {
         cancels.push({ ...order, why: "진입 전에 너무 멀리 감" });
         settled = true;
-      } else if (d > 0 ? bar.low <= order.entry : bar.high >= order.entry) {
+      } else if (ex ? filled && (touched || k === bars.length - 1) : touched) { // 거래소가 체결했는데 봉이 안 닿았으면 마지막 봉에 체결로 적는다
         settled = true;
-        const entry = d > 0 ? Math.min(order.entry, bar.open) : Math.max(order.entry, bar.open), risk = Math.abs(entry - order.stop);
+        const entry = (filled && ex.px) || (d > 0 ? Math.min(order.entry, bar.open) : Math.max(order.entry, bar.open)), risk = Math.abs(entry - order.stop);
         if (!(risk > 0) || (d > 0 ? entry <= order.stop : entry >= order.stop)) {
           cancels.push({ ...order, why: "체결가가 손절선 너머" });
           break;
@@ -179,7 +186,7 @@ export function evaluateCoins(series, book, max, taken = 0, pyramid = 0) {
         const done = hit ? { ...position, ...hit } : run(position, bars, k + 1);
         if (done) close(position, done);
         else keep.push(position);
-      } else if (order.waited >= COIN_RULES[order.kind].wait) {
+      } else if (!filled && order.waited >= COIN_RULES[order.kind].wait) {
         cancels.push({ ...order, why: `${order.waited}봉 안에 안 닿음` });
         settled = true;
       }
