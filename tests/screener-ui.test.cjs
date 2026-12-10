@@ -47,7 +47,7 @@ function setup({ platform, native, missing, missingAccount, connected = false, t
 		lastReport: '저장된 주식 보고서',
 	};
 	const app = { readAccount, calls, previews: [], state, errors: {}, result: { stocks: { fresh: false, preview: '주식\n미리보기' }, coins: { fresh: false, preview: '코인\n미리보기' } } };
-	const ctx = vm.createContext({ el, confirm, window: { chartdeskApp: platform && { platform }, ChartDeskNative: native },
+	const ctx = vm.createContext({ el, confirm, setInterval: (fn, ms) => { app.timer = { fn, ms }; return 7; }, clearInterval: id => { app.cleared = id; }, window: { chartdeskApp: platform && { platform }, ChartDeskNative: native },
 		fetch: async (url, options) => {
 			const route = url.replace('/api/screener/', '');
 			const body = options.body && JSON.parse(options.body);
@@ -534,7 +534,7 @@ test('현황에 상태 줄·성과·보유 표·내역 5줄·주간 보고를 �
 	Object.assign(app.state, {
 		enabled: true, lastTick: Date.now() - 60500, nextStock: Date.parse('2026-12-11T21:05:00Z'), nextCoinBar: Date.parse('2026-12-11T04:00:00Z'),
 		holdings: [
-			{ sym: 'PLTR', market: 'stock', strategy: 'ibs', acct: 'live', entry: 180, mark: 184.5, pnlPct: 2.5, upl: 1.2, stop: 171, since: 1 },
+			{ sym: 'PLTR', market: 'stock', strategy: 'ibs', acct: 'live', entry: 180, mark: 184.5, pnlPct: 2.5, upl: 1.2, stop: 171, tp: 200, since: Date.now() - 3 * 86400000 - 5000 },
 			{ sym: 'BTC', market: 'coin', strategy: 'ictLong', acct: 'demo', entry: 90000, mark: 89000, pnlPct: -1.11, upl: -3.4, stop: null },
 		],
 		perf: { today: 1.5, week: -3.25, total: null, trades: 20, winRate: 0.55, dailyLossLeft: 27.4 },
@@ -550,8 +550,8 @@ test('현황에 상태 줄·성과·보유 표·내역 5줄·주간 보고를 �
 		['승률 55% (20건)', ''], ['하루 손실 한도까지 27.40 USDT', '']]);
 	named(view, '보유 (2)');
 	const rows = all(view, n => n.tag === 'tr').slice(1).map(row => all(row, n => n.textContent).map(n => [n.textContent, n.className ?? '']));
-	assert.deepEqual(rows[0], [['PLTR', ''], ['IBS 눌림', ''], ['180 → 184.50 ', ''], ['(+2.50%)', 'up'], ['+1.20', 'up'], ['171', ''], ['실계좌', 'connection-state connected']]);
-	assert.deepEqual(rows[1].slice(3), [['(-1.11%)', 'down'], ['-3.40', 'down'], ['–', ''], ['모의', 'connection-state']]);
+	assert.deepEqual(rows[0], [['PLTR', ''], ['IBS 눌림', ''], ['180 → 184.50 ', ''], ['(+2.50%)', 'up'], ['+1.20', 'up'], ['171', ''], ['200', ''], ['3일', ''], ['실계좌', 'connection-state connected']]);
+	assert.deepEqual(rows[1].slice(3), [['(-1.11%)', 'down'], ['-3.40', 'down'], ['–', ''], ['–', ''], ['–', ''], ['모의', 'connection-state']]);
 	assert.equal(all(app.box, n => /보유\(전략 장부\)/.test(n.textContent)).length, 0);
 	const lists = all(view, n => n.tag === 'ul');
 	assert.deepEqual(lists.map(n => n.children.length), [5, 2]);
@@ -607,4 +607,36 @@ test('PC 꺼짐 알림 주소는 https만 저장하고 비우면 지운다', asy
 	ping.value = '';
 	await save.emit('click');
 	assert.deepEqual(app.calls.at(-1).body, { healthcheckUrl: null });
+});
+
+test('창이 열려 있는 동안 60초마다 현황을 다시 읽고, 닫히면 멈춘다', async () => {
+	const app = setup();
+	Object.assign(app.state, { holdings: [], journal: Array.from({ length: 6 }, (_, i) => ({ time: 1, sym: `J${ i }`, strategy: 'ibs', action: 'entry', result: 'ordered' })), weeklyText: '주간' });
+	await tick();
+	assert.equal(app.timer.ms, 60000);
+	named(app.box, '보유 없음');
+	const fold = () => find(app.box, n => n.className === 'screener-journal-all');
+	fold().open = true;
+	const ping = input(app.box, 'PC 꺼짐 알림 주소');
+	ping.value = '입력 중';
+	app.state.holdings = [{ sym: 'NEW', strategy: 'ibs', acct: 'live', entry: 1, mark: 1, since: '2026-12-01' }];
+	app.timer.fn();
+	await tick();
+	assert.equal(app.calls.filter(c => c.route === 'status').length, 2);
+	named(app.box, '보유 (1)');
+	assert.match(find(app.box, n => n.tag === 'td' && /^\d+일$/.test(n.textContent)).textContent, /^\d+일$/);
+	assert.equal(fold().open, true);
+	assert.ok(!find(app.box, n => n.className === 'screener-report' && n.tag === 'details').open);
+	assert.equal(ping.value, '입력 중');
+	app.box.isConnected = false;
+	app.timer.fn();
+	await tick();
+	assert.equal(app.cleared, 7);
+	assert.equal(app.calls.filter(c => c.route === 'status').length, 2);
+
+	const phone = setup({ missing: true });
+	await tick();
+	phone.timer.fn();
+	await tick();
+	assert.equal(phone.calls.filter(c => c.route === 'status').length, 1);
 });

@@ -4576,7 +4576,7 @@
 		});
 		return [el('b', { text: '신호 처리 내역' }), entries.length
 			? el('ul', {}, ...entries.slice(0, 5)) : el('p', { class: 'hint', text: '아직 기록 없음' }),
-			...(entries.length > 5 ? [el('details', {}, el('summary', { text: `전체 보기 (${ entries.length })` }),
+			...(entries.length > 5 ? [el('details', { class: 'screener-journal-all' }, el('summary', { text: `전체 보기 (${ entries.length })` }),
 				el('ul', {}, ...entries.slice(5)))] : [])];
 	}
 
@@ -4612,6 +4612,10 @@
 		}
 		if (Array.isArray(state.holdings)) {
 			const price = value => Number.isFinite(value) ? formatPrice(value) : '–';
+			const held = since => {
+				const days = since == null ? NaN : Math.floor((Date.now() - new Date(since).getTime()) / 86400000);
+				return Number.isFinite(days) ? `${ Math.max(0, days) }일` : '–';
+			};
 			const rows = state.holdings.filter(Boolean).map(h => el('tr', {},
 				el('td', {}, el('b', { text: h.sym })),
 				el('td', { text: state.strategies?.[h.strategy]?.name ?? coinStrategyNames[h.strategy] ?? h.strategy ?? '' }),
@@ -4619,13 +4623,15 @@
 					...(Number.isFinite(h.pnlPct) ? [el('span', { class: tone(h.pnlPct), text: `(${ formatPercent(h.pnlPct) })` })] : [])),
 				Number.isFinite(h.upl) ? el('td', { class: tone(h.upl), text: signed(h.upl) }) : el('td', { text: '–' }),
 				el('td', { text: price(h.stop) }),
+				el('td', { text: price(h.tp) }),
+				el('td', { text: held(h.since) }),
 				el('td', {}, el('span', {
 					class: h.acct === 'live' ? 'connection-state connected' : 'connection-state',
 					text: h.acct === 'live' ? '실계좌' : h.acct === 'demo' ? '모의' : '신호만',
 				}))));
 			rest.push(el('b', { text: `보유 (${ rows.length })` }), rows.length
 				? el('div', { class: 'bt-table' }, el('table', {},
-					el('thead', {}, el('tr', {}, ...['종목', '전략', '진입가 → 현재가', '손익 USDT', '손절가', '계좌'].map(text => el('th', { scope: 'col', text })))),
+					el('thead', {}, el('tr', {}, ...['종목', '전략', '진입가 → 현재가', '손익 USDT', '손절가', '익절가', '보유일', '계좌'].map(text => el('th', { scope: 'col', text })))),
 					el('tbody', {}, ...rows)))
 				: el('p', { class: 'hint', text: '보유 없음' }));
 		}
@@ -4937,6 +4943,9 @@
 			if (!exposureRadios.length) addExposures(state.exposures);
 			drawSettings();
 			const { status, rest } = screenerOverview(state);
+			// 자동 갱신 때 펼쳐 둔 전체 내역·주간 보고가 도로 접히지 않게 한다.
+			const open = [...overview.children].filter(node => node.open).map(node => node.className);
+			for (const node of rest) if (node.className && open.includes(node.className)) node.open = true;
 			overview.replaceChildren(...status, breakerLine, breakerAlert, ...rest);
 			const list = screenerChecklist(state);
 			checklist.replaceChildren(...(list ? [list] : []));
@@ -5080,6 +5089,14 @@
 			controls.hidden = true;
 			message.textContent = error.message;
 		});
+		// 창이 열려 있는 동안 현황을 1분마다 다시 읽는다. 창이 닫히면 멈춘다.
+		const timer = setInterval(() => {
+			if (box.isConnected === false) return clearInterval(timer);
+			if (!state || screenerPending) return;
+			screenerRequest('status').then(next => {
+				if (next && !screenerPending && box.isConnected !== false) showState(next);
+			}).catch(() => {});
+		}, 60000);
 		return box;
 	}
 

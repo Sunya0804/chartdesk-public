@@ -924,6 +924,7 @@ input[type="color"]::-webkit-color-swatch { border: 0; border-radius: 3px; }
 .screener summary { cursor: pointer; }
 .screener-overview > b { display: block; margin: 14px 0 4px; }
 .screener-overview > p { margin: 6px 0; }
+.screener-overview .bt-table th, .screener-overview .bt-table td { padding: 5px 4px; }
 .screener-perf { display: flex; flex-wrap: wrap; gap: 2px 14px; font-variant-numeric: tabular-nums; }
 .screener-overview ul, .screener-checklist ul { margin: 4px 0; padding: 0; list-style: none; font-size: 12px; }
 .screener-overview li, .screener-checklist li { padding: 3px 2px; overflow-wrap: anywhere; }
