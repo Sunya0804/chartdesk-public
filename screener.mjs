@@ -834,15 +834,17 @@ export function holdingsOf(state, account = null) {
  * 실계좌 확정 손익(USDT). records: OKX positions-history 줄(못 읽었으면 null → 전부 null). total·trades·winRate는 OKX가 보관하는 최근 3개월 기준.
  * dailyLossLeft: 하루 손실 한도까지 남은 여유 = 자산×dailyLoss + 오늘 손익(0 이하면 오늘 새 진입이 멈춘다).
  */
-export function perfOf(account, records, now = Date.now()) {
+/** since: 앱의 첫 실계좌 주문 시각. 그 전 기록(직접 매매 등)은 성과에서 뺀다. 하루 손실 여유는 차단 기준과 같게 계좌 전체로 센다. */
+export function perfOf(account, records, now = Date.now(), since = 0) {
   if (!records) return { today: null, week: null, total: null, trades: null, winRate: null, dailyLossLeft: null };
   const day = 86_400_000, kst = 9 * 3_600_000, midnight = Math.floor((now + kst) / day) * day - kst;
-  const sum = (since) => records.filter((r) => Number(r.uTime) >= since).reduce((total, r) => total + Number(r.realizedPnl ?? 0), 0);
-  const today = sum(midnight);
+  const sum = (list, from) => list.filter((r) => Number(r.uTime) >= from).reduce((total, r) => total + Number(r.realizedPnl ?? 0), 0);
+  // shortcut: 첫 주문 뒤의 직접 매매도 섞인다. 앱 주문만 가리려면 positions-history에 없는 clOrdId를 주문 내역과 맞춰야 한다.
+  const ours = records.filter((r) => Number(r.uTime) >= since);
   return {
-    today, week: sum(now - 7 * day), total: sum(0), trades: records.length,
-    winRate: records.length ? records.filter((r) => Number(r.realizedPnl) > 0).length / records.length : null,
-    dailyLossLeft: account?.equity > 0 ? account.equity * LIVE_LIMITS.dailyLoss + today : null,
+    today: sum(ours, midnight), week: sum(ours, now - 7 * day), total: sum(ours, 0), trades: ours.length,
+    winRate: ours.length ? ours.filter((r) => Number(r.realizedPnl) > 0).length / ours.length : null,
+    dailyLossLeft: account?.equity > 0 ? account.equity * LIVE_LIMITS.dailyLoss + sum(records, midnight) : null,
   };
 }
 
@@ -1514,7 +1516,7 @@ export function createScreener({ settings, loadState, saveState, broadcast, noti
     // OKX가 느려도 설정 저장·현황 응답을 붙잡지 않도록 2초만 기다린다(늦으면 이번엔 null, 다음 갱신 때 캐시에서 채워진다).
     const view = creds ? await Promise.race([liveView(creds, now), new Promise((done) => setTimeout(done, 2000, null).unref?.())]) : null;
     const { account, records } = view ?? { account: null, records: null };
-    return { lastTick: lastTick || state.lastTick || null, nextStock: nextStockCheck(now), nextCoinBar: nextCoinBar(now), holdings: holdingsOf(state, account), perf: perfOf(account, records, now), weeklyText: state.weeklyText ?? null };
+    return { lastTick: lastTick || state.lastTick || null, nextStock: nextStockCheck(now), nextCoinBar: nextCoinBar(now), holdings: holdingsOf(state, account), perf: perfOf(account, records, now, Math.min(...(state.journal ?? []).filter((r) => r.acct === "live" && r.result === "ordered").map((r) => r.time))), weeklyText: state.weeklyText ?? null };
   }
 
   /** 스크리닝 시작·종료를 텔레그램·디스코드로 알린다. why: "앱 시작", "설정에서 끔" 같은 이유. */

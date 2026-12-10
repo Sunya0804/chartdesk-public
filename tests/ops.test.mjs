@@ -193,6 +193,7 @@ test('화면용 현황: 보유에 실계좌 표시 가격·평가손익을 붙�
 		positions: [{ sym: 'NVDA', kind: 'trend', day: '2026-12-09', entry: 100, demo: { acct: 'live', sz: '1', stop: 95 } }, { sym: 'AAPL', kind: 'ibs', day: '2026-12-10', entry: 200, tp: 210 }],
 		coin: { positions: [{ sym: 'SOL', kind: 'ictLong', opened, entry: 50, stop: 48, tp: 56, demo: { acct: 'demo', sz: '1' } }] },
 		weeklyText: '이번 주 실거래 없음',
+		journal: [{ time: now - 60 * DAY * 1000, acct: 'live', result: 'ordered' }], // 첫 실계좌 주문이 기록보다 앞선다
 	};
 	const expected = [
 		{ sym: 'NVDA', market: 'stock', strategy: '50일선 추세', acct: 'live', entry: 100, mark: 110, pnlPct: 110 / 100 - 1, upl: 10, stop: 95, tp: null, since: '2026-12-09' },
@@ -215,4 +216,12 @@ test('화면용 현황: 보유에 실계좌 표시 가격·평가손익을 붙�
 	assert.deepEqual(holdingsOf(state, null)[0].mark, null);
 	assert.deepEqual(perfOf(null, null), { today: null, week: null, total: null, trades: null, winRate: null, dailyLossLeft: null });
 	assert.equal((await box.screener.status({}, {}, now)).perf.today, null);
+});
+
+test('성과는 앱의 첫 실계좌 주문 뒤 기록만 센다(그 전 직접 매매 제외), 주문이 없으면 0건', () => {
+	const now = Date.UTC(2026, 11, 11, 0, 0), first = now - 3_600_000;
+	const records = [{ uTime: String(first - 86_400_000), realizedPnl: '-500' }, { uTime: String(first + 60_000), realizedPnl: '2' }];
+	const perf = perfOf({ equity: 100 }, records, now, first);
+	assert.deepEqual([perf.total, perf.trades, perf.winRate], [2, 1, 1]);
+	assert.equal(perfOf({ equity: 100 }, records, now, Infinity).trades, 0);
 });
