@@ -166,7 +166,7 @@
 		return node;
 	}
 
-	const iconButton = (name, title, props = {}) => el('button', { class: 'icon-btn', title, ...props }, icon(name));
+	const iconButton = (name, title, props = {}) => el('button', { class: 'icon-btn', title, 'aria-label': title, ...props }, icon(name));
 
 	// ---------- 상태와 저장 ----------
 
@@ -915,7 +915,7 @@
 		const option = (item) => {
 			const star = el('button', {
 				class: `star${ state.watchlist.includes(item.id) ? ' on' : '' }`,
-				title: '관심종목에 추가 / 제거',
+				title: '관심종목에 추가 / 제거', 'aria-label': '관심종목에 추가 / 제거',
 				onclick: (event) => {
 					event.stopPropagation();
 					remember(item);
@@ -1163,10 +1163,20 @@
 	};
 
 	function refreshConnection() {
-		const down = [...ticker.streams.values()].some(stream => stream.up === false);
+		const providers = new Set([...ticker.wanted()].map(id => PROV.resolve(id)?.provider).filter(Boolean));
+		const streams = [...providers].filter(provider => provider.quoteStream).map(provider => ticker.streams.get(provider.id));
+		const down = streams.some(stream => stream?.up === false);
+		const pending = streams.some(stream => stream?.up == null);
+		const tab = activeTab();
+		const compares = tab.panes.slice(0, tab.layout).some(pane => pane.compare?.length);
+		const periodic = compares || [...providers].some(provider => !provider.quoteStream);
 		const node = $('conn');
-		node.className = `conn ${ down ? 'down' : 'up' }`;
-		node.textContent = down ? '연결 끊김' : '실시간';
+		node.className = down ? 'conn down' : pending ? 'conn' : 'conn up';
+		node.textContent = down ? '연결 끊김' : pending ? '연결 중' : periodic ? '주기 갱신' : '실시간';
+		const details = [...providers].map(provider => provider.quoteStream ? provider.label + ' 웹소켓'
+			: provider.label + ' 시세 약 ' + provider.quoteMs / 1000 + '초마다 갱신' + (provider.id === 'YAHOO' ? ' (지연 시세)' : ''));
+		if (compares) details.push('비교 차트 약 5초마다 갱신');
+		node.title = details.join(' · ');
 	}
 
 	function renderDetail() {
@@ -1382,7 +1392,7 @@
 			const change = el('span', { text: '' });
 			const remove = el('button', {
 				class: 'x',
-				title: '삭제',
+				title: '삭제', 'aria-label': '관심종목 삭제',
 				text: '×',
 				onclick: (event) => {
 					event.stopPropagation();
@@ -1632,7 +1642,7 @@
 				: `도달 ${ new Date(alert.triggeredAt).toLocaleTimeString('ko-KR') }`;
 			const remove = el('button', {
 				class: 'x',
-				title: '삭제',
+				title: '삭제', 'aria-label': '알림 삭제',
 				text: '×',
 				onclick: () => {
 					state.alerts = state.alerts.filter(a => a.id !== alert.id);
@@ -1840,7 +1850,7 @@
 			const count = state.indicators.filter(item => item.type === def.id).length;
 			const star = el('button', {
 				class: `star${ state.favoriteIndicators.includes(def.id) ? ' on' : '' }`,
-				title: '즐겨찾기에 추가 / 제거',
+				title: '즐겨찾기에 추가 / 제거', 'aria-label': '즐겨찾기에 추가 / 제거',
 				onclick: (event) => {
 					event.stopPropagation();
 					state.favoriteIndicators = state.favoriteIndicators.includes(def.id)
@@ -1852,7 +1862,7 @@
 			}, icon('star'));
 			const about = el('button', {
 				class: `ind-btn about${ explained === def.id ? ' on' : '' }`,
-				title: '설명과 사용법',
+				title: '설명과 사용법', 'aria-label': '설명과 사용법',
 				onclick: (event) => {
 					event.stopPropagation();
 					explained = explained === def.id ? null : def.id;
@@ -2163,7 +2173,7 @@
 					}),
 					el('button', {
 						class: 'ind-btn',
-						title: '레벨 삭제',
+						title: '레벨 삭제', 'aria-label': '레벨 삭제',
 						text: '×',
 						onclick: () => {
 							style.levels.splice(i, 1);
@@ -2365,7 +2375,7 @@
 			});
 			this.intervalButtons = MAIN_INTERVALS.map(id =>
 				el('button', { text: intervalLabel(id), onclick: () => this.setInterval(id) }));
-			this.moreIntervals = el('button', { class: 'more-int', title: '다른 주기' });
+			this.moreIntervals = el('button', { class: 'more-int', title: '다른 주기', 'aria-label': '다른 주기 선택' });
 			this.moreIntervals.addEventListener('click', () => this.openIntervalMenu());
 			this.typeButton = el('button', { class: 'chip', title: '차트 종류', 'data-action': 'type' }, icon('candles'), el('span'));
 			this.typeButton.addEventListener('click', () => this.openTypeMenu());
@@ -2418,7 +2428,7 @@
 			this.replayButton = el('button', { class: 'foot-btn', title: '바 리플레이: 고른 봉부터 한 봉씩 다시 보여 줍니다', text: '리플레이', onclick: () => this.toggleReplay() });
 			this.clearTradesButton = el('button', { class: 'foot-btn', text: '거래 표시 지우기', hidden: '', onclick: () => this.clearTrades() });
 			this.replayBar = el('div', { class: 'replay-bar', hidden: '' });
-			this.plusButton = el('button', { class: 'price-plus', hidden: '', title: '이 가격에 지정가 주문(리플레이 모의 매매) 또는 알림', text: '+' });
+			this.plusButton = el('button', { class: 'price-plus', hidden: '', title: '이 가격에 지정가 주문(리플레이 모의 매매) 또는 알림', 'aria-label': '이 가격에 지정가 주문 또는 알림', text: '+' });
 			this.plusButton.addEventListener('click', () => this.openPlusMenu());
 			this.body.append(this.replayBar, this.plusButton);
 			const foot = el('div', { class: 'pane-foot' },
@@ -2846,6 +2856,7 @@
 				const title = ind.cfg.hidden ? '보이기' : '숨기기';
 				if (ind.eye.title !== title) {
 					ind.eye.title = title;
+					ind.eye.setAttribute('aria-label', title);
 					ind.eye.replaceChildren(icon(ind.cfg.hidden ? 'eyeOff' : 'eye'));
 				}
 				for (const plot of ind.def.plots) {
@@ -2869,14 +2880,14 @@
 			const name = `${ args ? `${ def.short } ${ args }` : def.short }${ frame ? ` · ${ intervalLabel(frame) }` : '' }`;
 			const nodes = [el('span', { class: 'ind-name', text: name })];
 			// 값의 글자 폭이 변해도 버튼이 밀리지 않도록 버튼을 값보다 앞에 둔다.
-			const eye = el('button', { class: 'ind-btn', title: cfg.hidden ? '보이기' : '숨기기' }, icon(cfg.hidden ? 'eyeOff' : 'eye'));
+			const eye = el('button', { class: 'ind-btn', title: cfg.hidden ? '보이기' : '숨기기', 'aria-label': cfg.hidden ? '보이기' : '숨기기' }, icon(cfg.hidden ? 'eyeOff' : 'eye'));
 			eye.addEventListener('click', () => this.toggleIndicator(cfg.id));
 			ind.eye = eye;
-			const gear = el('button', { class: 'ind-btn', title: '설정' }, icon('gear'));
+			const gear = el('button', { class: 'ind-btn', title: '설정', 'aria-label': '지표 설정' }, icon('gear'));
 			gear.addEventListener('click', () => openIndicatorSettings(gear, this, cfg.id));
-			const about = el('button', { class: 'ind-btn', title: '설명과 사용법' }, icon('help'));
+			const about = el('button', { class: 'ind-btn', title: '설명과 사용법', 'aria-label': '설명과 사용법' }, icon('help'));
 			about.addEventListener('click', () => openIndicatorHelp(about, def));
-			const remove = el('button', { class: 'ind-btn', title: '삭제' }, icon('close'));
+			const remove = el('button', { class: 'ind-btn', title: '삭제', 'aria-label': '지표 삭제' }, icon('close'));
 			remove.addEventListener('click', () => this.removeIndicator(cfg.id));
 			const actions = el('span', { class: 'ind-actions' }, eye, gear, about, remove);
 			if (def.id === 'bulldan') {
@@ -3316,6 +3327,7 @@
 			bell.classList.toggle('on', on);
 			bell.setAttribute('aria-pressed', String(on));
 			bell.title = on ? '이 선에 알림이 설정되어 있습니다 · 알림 추가' : '이 선에 알림: 가격이 넘으면 알립니다';
+			bell.setAttribute('aria-label', bell.title);
 		}
 
 		showCrosshairAt(time) {
@@ -3426,7 +3438,7 @@
 					title: symbolTitle(item.symbol),
 				}, 0);
 				const value = el('b');
-				const remove = el('button', { class: 'ind-btn', title: '비교 끄기' }, icon('close'));
+				const remove = el('button', { class: 'ind-btn', title: '비교 끄기', 'aria-label': '비교 끄기' }, icon('close'));
 				const swatch = el('i', { class: 'swatch' });
 				swatch.style.background = item.color;
 				const row = el('div', { class: 'legend-row cmp-row' }, swatch, el('span', { class: 'ind-name', text: symbolTitle(item.symbol) }), el('span', { class: 'ind-actions' }, remove), value);
@@ -3436,6 +3448,7 @@
 			});
 			this.applyScale();
 			for (const compare of this.compares) this.loadCompare(compare, token);
+			refreshConnection();
 		}
 
 		async loadCompare(compare, token) {
@@ -3662,7 +3675,7 @@
 						this.replay.setup = false;
 						this.renderReplayBar();
 					} }),
-					el('button', { class: 'text-btn', text: '✕', title: '리플레이 끝내기', onclick: () => this.endReplay(true) })),
+					el('button', { class: 'text-btn', text: '✕', title: '리플레이 끝내기', 'aria-label': '리플레이 끝내기', onclick: () => this.endReplay(true) })),
 				el('p', { class: 'paper-note', text: '손절·익절은 진입가 대비 가격 변화 %입니다(0이면 쓰지 않음). 선물은 격리 증거금으로 계산하고, 청산가에 닿으면 증거금을 모두 잃습니다.' }));
 			this.replayBar.hidden = false;
 			this.placeReplayBar();
@@ -3787,7 +3800,7 @@
 			refs.status.textContent = this.paperStatus();
 			refs.orders.replaceChildren(...account.orders.map(order => el('span', { class: `paper-order ${ order.side > 0 ? 'up' : 'down' }` },
 				`지정 ${ account.sideName(order.side) } ${ window.ChartDeskPaper.formatQty(order.qty) } @ ${ formatPrice(order.price, this.precision) }`,
-				el('button', { class: 'x', title: '주문 취소', text: '×', onclick: () => this.paperCancel(order.id) }))));
+				el('button', { class: 'x', title: '주문 취소', 'aria-label': '주문 취소', text: '×', onclick: () => this.paperCancel(order.id) }))));
 			refs.orders.hidden = account.orders.length === 0;
 		}
 
@@ -3864,7 +3877,7 @@
 			}
 			const playing = replay.timer !== 0;
 			const speeds = [1, 2, 5, 10, 30];
-			const button = (text, title, onClick) => el('button', { class: 'text-btn', text, title, onclick: onClick });
+			const button = (text, title, onClick) => el('button', { class: 'text-btn', text, title, 'aria-label': title, onclick: onClick });
 			const speed = selectInput(replay.speed, speeds.map(value => [value, `${ value }봉/초`]), (value) => {
 				replay.speed = Number(value);
 				if (replay.timer) this.playReplay(true);
@@ -4161,7 +4174,7 @@
 			if (!single) {
 				node.append(el('button', {
 					class: 'close',
-					title: '탭 닫기',
+					title: '탭 닫기', 'aria-label': '탭 닫기',
 					text: '×',
 					onclick: (event) => {
 						event.stopPropagation();
@@ -4231,7 +4244,7 @@
 		for (const group of DRAW.GROUPS) {
 			const main = el('button', { class: 'icon-btn' });
 			main.addEventListener('click', () => setTool(activeTool === main.dataset.tool ? null : main.dataset.tool));
-			const more = el('button', { class: 'tool-more', title: `${ group.name } 펼치기`, 'data-group': group.id }, icon('more'));
+			const more = el('button', { class: 'tool-more', title: `${ group.name } 펼치기`, 'aria-label': `${ group.name } 펼치기`, 'data-group': group.id }, icon('more'));
 			const node = el('div', { class: 'tool-group' }, main, more);
 			const open = () => openToolMenu(node, group);
 			more.addEventListener('click', open);
@@ -4300,6 +4313,7 @@
 			if (main.dataset.tool !== tool.id) {
 				main.dataset.tool = tool.id;
 				main.title = `${ tool.name }${ tool.key ? ` (Alt+${ tool.key })` : '' } · 오른쪽 화살표로 다른 도구 선택`;
+				main.setAttribute('aria-label', tool.name);
 				main.replaceChildren(icon(toolIcon(tool)));
 			}
 			main.classList.toggle('on', tool.id === activeTool);
@@ -4511,7 +4525,7 @@
 		if (path === 'status' && response.status === 404) return null;
 		if (!response.ok) {
 			const result = await response.json().catch(() => ({}));
-			throw new Error(result.error ?? `HTTP ${ response.status }`);
+			throw Object.assign(new Error(result.error ?? `HTTP ${ response.status }`), { status: response.status });
 		}
 		return response.json();
 	}
@@ -4542,9 +4556,27 @@
 			group('최근 기록', recent.map(p => item(p,
 				`${ p.coin ? '코인' : '주식' } · ${ p.exitDay } 청산 · ${ formatPrice(p.entry) } → ${ formatPrice(p.exit) } · ${ p.why }`,
 				el('span', { class: p.ret > 0 ? 'up' : p.ret < 0 ? 'down' : '', text: formatPercent(p.ret * 100) })))),
+			...(Array.isArray(state.journal) ? [screenerJournal(state.journal, strategies)] : []),
 			el('details', {}, el('summary', { text: '마지막 보고서' }),
 				...screenerReports(state.lastReport, coin.lastReport)),
 		];
+	}
+
+	function screenerJournal(rows, strategies) {
+		const actions = { entry: '진입', exit: '청산' };
+		const results = { ordered: '주문', skipped: '건너뜀', failed: '실패' };
+		const accounts = { live: '실계좌', demo: '모의' };
+		const entries = rows.filter(Boolean).map(row => {
+			const date = row.time == null ? null : new Date(row.time);
+			const time = date && Number.isFinite(date.getTime()) && date.toLocaleString('ko-KR', {
+				month: 'numeric', day: 'numeric', hour: '2-digit', minute: '2-digit', hourCycle: 'h23',
+			});
+			const strategy = strategies?.[row.strategy]?.name ?? coinStrategyNames[row.strategy] ?? row.strategy;
+			return el('li', { text: [time, row.sym, strategy, actions[row.action], results[row.result],
+				row.reason, accounts[row.acct]].filter(Boolean).join(' · ') });
+		});
+		return el('details', {}, el('summary', { text: '신호 처리 내역' }), entries.length
+			? el('ul', {}, ...entries) : el('p', { class: 'hint', text: '아직 기록 없음' }));
 	}
 
 	function screenerReports(stocks, coins) {
@@ -4561,7 +4593,6 @@
 	function screenerSection() {
 		const box = el('section', { class: 'sync screener' });
 		box.hidden = true;
-		if (window.chartdeskApp?.platform === 'android' || window.ChartDeskNative) return box;
 
 		const message = el('p', { class: 'hint', role: 'status', 'aria-live': 'polite', style: 'white-space: pre-line' });
 		const controls = el('fieldset', { 'aria-label': '스크리너 설정' });
@@ -4601,6 +4632,7 @@
 		const disconnect = button('연결 끊기', () => {
 			if (confirm('실계좌 읽기 키를 지울까요?')) return changeReadAccount('DELETE');
 		}, 'clear-btn');
+		const refreshRead = button('새로고침', () => loadReadAccount());
 		const tradeBadge = el('span', {});
 		const tradeHint = el('span', { class: 'hint' });
 		const tradeLimits = el('p', { class: 'hint' });
@@ -4623,6 +4655,19 @@
 		const summary = el('p', { class: 'hint' });
 		const stop = button('자동매매 멈춤', () => stopLive(false));
 		const stopButtons = el('div', { class: 'sync-row' }, stop, button('멈추고 실계좌 포지션 정리', () => stopLive(true)));
+		const previewHint = el('p', { class: 'hint', hidden: true });
+		const breakerLine = el('p', { class: 'hint', hidden: true });
+		const breakerAlert = el('div', { class: 'sync-row', role: 'alert', hidden: true },
+			el('b', { class: 'down', text: '낙폭 한도에 닿아 새 진입을 멈췄습니다' }),
+			button('다시 시작', () => {
+				if (!confirm('낙폭 차단을 해제하고 새 진입을 다시 시작할까요?')) return;
+				return action('차단 해제 중…', async () => {
+					await screenerRequest('breaker/reset', {});
+					await loadStatus();
+					message.textContent = '';
+				});
+			}));
+		let previewRequest = 0;
 		let readRequest = 0;
 		let state;
 
@@ -4630,6 +4675,7 @@
 			showConnection(readBadge, data.connected);
 			readForm.hidden = data.connected;
 			disconnect.hidden = !data.connected;
+			refreshRead.hidden = !data.connected;
 			const line = text => el('p', { class: 'hint', text });
 			if (!data.connected || data.error) {
 				readStatus.replaceChildren();
@@ -4637,20 +4683,29 @@
 				return;
 			}
 			const amount = value => Number(value).toLocaleString('en-US', { maximumFractionDigits: 2 });
-			readStatus.replaceChildren(line(`UID …${ data.uidTail } · 총 ${ amount(data.equity) } USDT · 주문 가능 ${ amount(data.available) } USDT`));
-			if (data.ipBound === false) readStatus.append(line('IP 제한 없음 (권장: OKX에서 이 PC 공인 IP 등록)'));
+			const prefix = state ? `UID …${ data.uidTail } · 총` : '자산';
+			readStatus.replaceChildren(line(`${ prefix } ${ amount(data.equity) } USDT · 주문 가능 ${ amount(data.available) } USDT`));
+			if (state && data.ipBound === false) readStatus.append(line('IP 제한 없음 (권장: OKX에서 이 PC 공인 IP 등록)'));
 			for (const p of data.positions ?? []) {
-				readStatus.append(line(`${ p.instId } · ${ p.pos }계약 · 평단 ${ p.avgPx } · 미실현 ${ p.upl } USDT · ${ p.lever }배`));
+				if (state) {
+					readStatus.append(line(`${ p.instId } · ${ p.pos }계약 · 평단 ${ p.avgPx } · 미실현 ${ p.upl } USDT · ${ p.lever }배`));
+					continue;
+				}
+				const short = p.posSide === 'short' || (p.posSide !== 'long' && Number(p.pos) < 0);
+				const price = p.markPx != null && p.markPx !== '' ? ' → 현재가 ' + p.markPx : '';
+				const row = line(`${ p.instId } · ${ short ? '숏' : '롱' } · 평단 ${ p.avgPx }${ price } · `);
+				row.append(el('span', { class: p.upl > 0 ? 'up' : p.upl < 0 ? 'down' : '', text: `손익 ${ p.upl } USDT` }), ` · ${ p.lever }배`);
+				readStatus.append(row);
 			}
-			if (!data.positions?.length) readStatus.append(line('열린 포지션 없음'));
+			if (!data.positions?.length) readStatus.append(line(state ? '열린 포지션 없음' : '보유 포지션 없음'));
 		}
 
 		async function loadReadAccount() {
 			const id = ++readRequest;
-			showConnection(readBadge, state.okxRead?.connected);
-			if (state.okxRead?.connected === false) return drawReadAccount({ connected: false });
+			if (state) showConnection(readBadge, state.okxRead?.connected);
+			if (state?.okxRead?.connected === false) return drawReadAccount({ connected: false });
 			readForm.hidden = true;
-			disconnect.hidden = !state.okxRead?.connected;
+			if (state) disconnect.hidden = !state.okxRead?.connected;
 			readStatus.textContent = '실계좌 조회 중…';
 			try {
 				const data = await screenerRequest('account');
@@ -4659,7 +4714,10 @@
 			catch (error) {
 				if (id === readRequest) {
 					readStatus.textContent = error.message;
-					readForm.hidden = !!state.okxRead?.connected;
+					readForm.hidden = state ? !!state.okxRead?.connected : !disconnect.hidden;
+					if (!state && error.status === 404) {
+						box.replaceChildren(el('p', { class: 'hint', text: '신호·자동매매는 스크리너를 지원하는 PC에서 사용할 수 있습니다.' }));
+					}
 				}
 			}
 		}
@@ -4685,6 +4743,33 @@
 		}
 
 		const percent = ratio => Number((ratio * 100).toFixed(2));
+
+		async function loadPreview() {
+			const id = ++previewRequest;
+			previewHint.hidden = true;
+			previewHint.textContent = '';
+			if (!state?.okxTrade?.connected || state.exposure == null || state.preset == null) return '';
+			const query = `exposure=${ encodeURIComponent(state.exposure) }&preset=${ encodeURIComponent(state.preset) }`;
+			try {
+				const data = await screenerRequest(`live/preview?${ query }`);
+				if (id !== previewRequest || !data || data.error) return '';
+				const parts = [];
+				if (Number.isFinite(data.equity)) parts.push(`자산 약 ${ formatPrice(data.equity, 2) } USDT`);
+				for (const [label, market] of [['주식', data.stock], ['코인', data.coin]]) {
+					if (!Number.isFinite(market?.perEntry)) continue;
+					const slots = Number.isFinite(market.slots) ? `(최대 ${ market.slots }칸)` : '';
+					parts.push(`${ label } 1회 약 ${ formatPrice(market.perEntry, 2) } USDT${ slots }`);
+				}
+				const symbols = Array.isArray(data.tooSmall) && data.tooSmall.map(item => item?.sym).filter(Boolean);
+				if (symbols.length) parts.push(`최소 수량 때문에 못 사는 종목: ${ symbols.join(', ') }`);
+				previewHint.textContent = parts.join(' · ');
+				previewHint.hidden = !parts.length;
+				return previewHint.textContent;
+			}
+			catch {
+				return '';
+			}
+		}
 
 		function addModes(presets) {
 			for (const [id, preset] of Object.entries(presets)) {
@@ -4746,6 +4831,11 @@
 				timeZone: 'Asia/Seoul', month: 'numeric', day: 'numeric', hour: '2-digit', minute: '2-digit', hourCycle: 'h23',
 			});
 			summary.textContent = `${ trading } · 실계좌 포지션 ${ count }개 · 마지막 확인 ${ last }`;
+			const breaker = state.breaker;
+			breakerLine.hidden = !Number.isFinite(breaker?.drawdown) || !Number.isFinite(breaker?.limit);
+			breakerLine.textContent = breakerLine.hidden ? '' :
+				`고점 대비 −${ percent(Math.abs(breaker.drawdown)) }% (한도 −${ percent(Math.abs(breaker.limit)) }%)`;
+			breakerAlert.hidden = !breaker?.tripped;
 			tradeLimits.textContent = `켜면 새 신호부터 모의 대신 실계좌로, 운용 방식의 비중 그대로 주문합니다. 안전장치: 1회 최대 자산의 ${ percent(maxEntry) }%, 하루 확정 손실이 자산의 ${ percent(dailyLoss) }%면 그날 새 진입을 멈춥니다.`;
 		}
 
@@ -4775,8 +4865,21 @@
 		}
 
 		async function loadStatus() {
-			showState(await screenerRequest('status'));
-			if (!state) return;
+			const status = await screenerRequest('status');
+			if (!status) {
+				state = null;
+				for (const input of readKeys) input.type = 'password';
+				controls.setAttribute('aria-label', '실계좌 현황 (읽기 전용)');
+				refreshRead.hidden = true;
+				disconnect.hidden = true;
+				controls.replaceChildren(el('section', { class: 'okx-card' }, serviceHeading('실계좌 현황 (읽기 전용)', readBadge),
+					readForm, readStatus, el('div', { class: 'sync-row' }, refreshRead, disconnect)));
+				box.replaceChildren(controls);
+				box.hidden = false;
+				return loadReadAccount();
+			}
+			showState(status);
+			loadPreview();
 			loadAccount();
 			loadReadAccount();
 		}
@@ -4801,7 +4904,17 @@
 
 		function save(body) {
 			return action('저장 중…', async () => {
-				showState(await screenerRequest('config', body));
+				const refresh = 'exposure' in body || 'preset' in body || 'okxTrade' in body;
+				if (refresh) {
+					++previewRequest;
+					previewHint.hidden = true;
+				}
+				try {
+					showState(await screenerRequest('config', body));
+				}
+				finally {
+					if (refresh) loadPreview();
+				}
 				if ('okx' in body) {
 					keys.forEach(input => { input.value = ''; });
 					loadAccount();
@@ -4822,9 +4935,17 @@
 			});
 		}
 
-		live.addEventListener('change', () => {
+		live.addEventListener('change', async () => {
+			if (!live.checked) return save({ liveTrading: false });
+			const preview = loadPreview();
+			const id = previewRequest;
+			const amount = await preview;
+			if (id !== previewRequest || !live.checked || box.isConnected === false || controls.disabled) {
+				live.checked = state.liveTrading;
+				return;
+			}
 			const { maxEntry, dailyLoss } = state.liveLimits;
-			if (live.checked && !confirm(`OKX 실계좌로 실제 주문을 넣습니다.\n운용 방식 비중 그대로 주문하고, 1회 최대 자산의 ${ percent(maxEntry) }%, 하루 확정 손실이 자산의 ${ percent(dailyLoss) }%면 그날 새 진입을 멈춥니다.\n켤까요?`)) {
+			if (!confirm(`OKX 실계좌로 실제 주문을 넣습니다.\n운용 방식 비중 그대로 주문하고, 1회 최대 자산의 ${ percent(maxEntry) }%, 하루 확정 손실이 자산의 ${ percent(dailyLoss) }%면 그날 새 진입을 멈춥니다.${ amount ? `\n${ amount }` : '' }\n켤까요?`)) {
 				live.checked = false;
 				return;
 			}
@@ -4839,21 +4960,22 @@
 		enabled.addEventListener('change', () => save({ enabled: enabled.checked }));
 		demo.addEventListener('change', () => save({ demoTrading: demo.checked }));
 		controls.append(field('스크리너 켜기', enabled), el('b', { text: '운용 방식' }), modes,
-			el('b', { text: '노출 배수 (레버리지)' }), exposures,
+			el('b', { text: '노출 배수 (레버리지)' }), exposures, previewHint,
 			el('p', { class: 'hint', text: '자리가 다 찼을 때 자산 대비 총 노출입니다. 낮추면 진입 비중이 같은 비율로 줄고, 거래소 레버리지(격리)는 이 배수에 맞춰 정해집니다. 모의·실계좌 모두에 적용됩니다.' }),
-			el('b', { text: 'OKX' }),
+			el('b', { text: 'OKX 키' }),
 			el('section', { class: 'okx-card' }, serviceHeading('모의투자 키 (자동매매 연습용)', demoBadge),
+				el('p', { class: 'hint', text: '연습 주문에 씁니다' }),
 				keyForm, savedKey, field('모의 자동매매', demo), account,
 				el('p', { class: 'hint', text: '코인은 ICT 롱(20종)과 ㄴ자(8종)만 자동매매하고, 과매도·꼬리·ICT 숏은 참고 알림만 보냅니다.' })),
 			el('section', { class: 'okx-card' }, serviceHeading('실계좌 · 읽기 전용 (알림에 금액 표시용)', readBadge),
-				el('p', { class: 'hint', text: '읽기 권한만 있는 키를 연결하면 잔고·포지션을 조회해 매수 알림에 금액(USDT)과 수량을 표시합니다.' }),
+				el('p', { class: 'hint', text: '알림에 금액을 표시하는 데 씁니다' }),
 				readForm, readStatus, el('div', { class: 'sync-row' }, disconnect)),
 			el('section', { class: 'okx-card' }, serviceHeading('실계좌 자동매매 (거래 키)', tradeBadge),
-				el('p', { class: 'hint', text: 'OKX에서 읽기와 거래 권한만 체크한 키를 연결하세요. 출금 권한이 있는 키는 저장하지 않아 앱은 송금·출금을 할 수 없습니다.' }),
+				el('p', { class: 'hint', text: '실계좌 자동매매에 씁니다. OKX에서 읽기·거래 권한만 체크하세요. 출금 권한이 있는 키는 거절됩니다.' }),
 				tradeForm, tradeSaved, field('실계좌 자동매매', live), stopButtons, tradeLimits,
 				el('p', { class: 'hint', text: '이미 연 포지션의 손절·청산은 그 포지션을 연 계좌에서 계속합니다.' })),
 			el('div', { class: 'sync-row' }, run));
-		box.append(el('p', { class: 'title', text: '주식·코인 스크리너' }), summary,
+		box.append(el('p', { class: 'title', text: '주식·코인 스크리너' }), summary, breakerLine, breakerAlert,
 			el('p', { class: 'hint', text: '이 PC에서 ChartDesk가 켜져 있는 동안 미국장 마감 5분 뒤와 코인 4시간봉 마감마다 신호를 확인하고, 1분마다 코인 가격을 감시해 텔레그램·디스코드·윈도우로 알립니다. 실계좌 자동매매를 켜면 OKX 실계좌로 주문합니다(출금 권한 없는 키만). 스크리너를 켜 두면 Windows 로그인 때 트레이로 자동 시작합니다.' }),
 			controls, message, results, book);
 		Promise.resolve(screenerPending).catch(() => {}).then(loadStatus).catch(error => {
@@ -5345,7 +5467,7 @@
 	// ---------- 설정·신호 창 ----------
 	function openAppDialog(id, title, ...content) {
 		closePopover();
-		const close = el('button', { class: 'icon-btn', 'aria-label': '닫기', text: '×', onclick: () => dialog.close() });
+		const close = el('button', { class: 'icon-btn', title: '닫기', 'aria-label': '닫기', text: '×', onclick: () => dialog.close() });
 		const dialog = el('dialog', { id, class: 'app-dialog', 'aria-labelledby': id + '-title' },
 			el('div', { class: 'lab-head' }, el('b', { id: id + '-title', text: title }), el('span', { class: 'spacer' }), close),
 			...content);
@@ -5426,8 +5548,7 @@
 
 	$('signals-btn').addEventListener('click', () => {
 		const section = screenerSection();
-		const note = el('p', { class: 'hint signals-note', text: '신호·자동매매는 스크리너를 지원하는 PC에서 사용할 수 있습니다.' });
-		openAppDialog('signals-dialog', '신호·자동매매', el('div', { class: 'lab-body' }, section, note));
+		openAppDialog('signals-dialog', '신호·자동매매', el('div', { class: 'lab-body' }, section));
 	});
 
 	// 조건 검색 창이 열린 뒤 제목도 같은 버튼 이름으로 맞춘다.

@@ -2,12 +2,12 @@
 import { createServer } from "node:http";
 import { spawn } from "node:child_process";
 import { randomBytes } from "node:crypto";
-import { existsSync } from "node:fs";
+import { existsSync, readFileSync, renameSync, rmSync, writeFileSync } from "node:fs";
 import { appendFile, copyFile, mkdir, readFile, rename, rm, writeFile } from "node:fs/promises";
 import { homedir, tmpdir } from "node:os";
 import { delimiter, dirname, extname, join, normalize, resolve, sep } from "node:path";
 import { fileURLToPath } from "node:url";
-import { checkReadKey, checkTradeKey, createScreener, demoAccount, EXPOSURES, LIVE_LIMITS, PRESETS, readAccountStatus, SECTORS, STRATEGIES } from "./screener.mjs";
+import { breakerView, checkReadKey, checkTradeKey, createScreener, demoAccount, EXPOSURES, LIVE_LIMITS, livePreview, PRESETS, readAccountStatus, SECTORS, STRATEGIES } from "./screener.mjs";
 
 const home = fileURLToPath(new URL(".", import.meta.url));
 const root = join(home, "public");
@@ -405,13 +405,135 @@ async function openLogin(id) {
   return true;
 }
 
-async function readKeys() {
+// ---------- 키 파일 ----------
+// 비밀 값(AI 키, 봇 토큰, 웹후크, OKX 키·시크릿·암호)은 데스크톱 앱이 넘겨 준 protect(Electron safeStorage)로 암호화해 `enc:v1:<base64>`로 적는다.
+// protect가 없으면(테스트·안드로이드·node 직접 실행) 평문 그대로다. 설정값(enabled, liveTrading, chatId 등)은 늘 평문이다.
+const SEALED = "enc:v1:";
+const SECRET_NAMES = new Set(["token", "webhook", "key", "secret", "passphrase"]);
+let protect = null;
+let sealBroken = false; // 암호화가 실패하면 읽을 때마다 파일을 다시 쓰지 않게 한다
+let keyAlarm = false;
+const lockedOf = new WeakMap(); // 풀지 못한 값: readKeys가 돌려준 객체 → [{ path, raw }]. 다시 쓸 때 파일에서 사라지지 않게 한다
+
+/** 비밀 문자열이 있는 자리를 [부모, 이름, 경로]로 모은다. 맨 위에서는 AI 서비스 이름만, 그 아래에서는 SECRET_NAMES만 비밀이다. */
+function secretLeaves(node, path = [], found = []) {
+  for (const [name, value] of Object.entries(node)) {
+    if (typeof value === "string") {
+      if (value && (path.length ? SECRET_NAMES.has(name) : Object.hasOwn(ai, name))) found.push([node, name, [...path, name]]);
+    } else if (value && typeof value === "object") secretLeaves(value, [...path, name], found);
+  }
+  return found;
+}
+
+/** 평문 비밀 값을 암호화해 바꿔 넣고, 못 바꾼 개수를 돌려준다. 다시 풀어 같은 값인지 확인한 것만 바꾼다. */
+function seal(tree) {
+  let failed = 0;
+  if (!protect) return 0;
+  for (const [node, name] of secretLeaves(tree)) {
+    const value = node[name];
+    if (value.startsWith(SEALED)) continue;
+    try {
+      const sealed = protect.encrypt(value);
+      if (typeof sealed !== "string" || protect.decrypt(sealed) !== value) throw new Error("다시 푼 값이 다릅니다");
+      node[name] = SEALED + sealed;
+    } catch (error) {
+      failed += 1;
+      console.error("키 암호화 실패:", error?.message ?? error);
+    }
+  }
+  return failed;
+}
+
+// 동시에 두 곳이 써도 섞이지 않게 한 번에(동기) 임시 파일에 쓰고 바꿔 끼운다.
+function writeKeyFile(tree) {
+  const temp = `${keyFile}.tmp`, text = JSON.stringify(tree, null, 2);
+  writeFileSync(temp, text, { mode: 0o600 });
   try {
-    const keys = JSON.parse(await readFile(keyFile, "utf8"));
-    return keys && typeof keys === "object" ? keys : {};
+    renameSync(temp, keyFile);
+  } catch {
+    // 윈도우에서는 다른 곳이 파일을 읽는 순간 바꿔 끼우기가 EPERM으로 실패한다. 그때는 예전처럼 바로 덮어쓴다.
+    writeFileSync(keyFile, text, { mode: 0o600 });
+    rmSync(temp, { force: true });
+  }
+}
+
+/** 키 파일을 쓰는 한 곳. 암호화에 실패한 값은 잃지 않도록 평문으로 둔다. */
+export async function writeKeys(keys) {
+  const out = structuredClone(keys);
+  // 풀지 못해 빼 둔 값은 새로 넣은 값이 없으면 암호문 그대로 되돌려 적는다.
+  for (const { path, raw } of lockedOf.get(keys) ?? []) {
+    const parent = path.slice(0, -1).reduce((node, name) => node?.[name], out);
+    if (parent && typeof parent === "object" && parent[path.at(-1)] === undefined) parent[path.at(-1)] = raw;
+  }
+  if (seal(out)) sealBroken = true;
+  writeKeyFile(out);
+}
+
+/** 사용자가 키를 지웠으면 풀지 못해 빼 둔 암호문도 같이 버린다(지운 키가 저장할 때 되살아나지 않게). */
+export function forget(keys, where) {
+  const locked = lockedOf.get(keys);
+  if (locked) lockedOf.set(keys, locked.filter(({ path }) => path.join(".") !== where));
+}
+
+/** 평문 키 파일을 처음 만나면 암호화해 다시 쓴다. 하나라도 암호화하지 못하면 파일을 그대로 둔다(키는 계속 평문으로 쓴다). */
+function migrateKeys() {
+  try {
+    const raw = JSON.parse(readFileSync(keyFile, "utf8"));
+    if (seal(raw)) sealBroken = true;
+    else writeKeyFile(raw);
+  } catch (error) {
+    sealBroken = true;
+    console.error("키 파일 암호화 이전 실패:", error?.message ?? error);
+  }
+}
+
+/** 풀지 못한 키를 한 번 알린다. 그 키는 없는 것으로 동작한다(실계좌 키면 주문이 나가지 않는다). */
+function keyTrouble(paths, reason) {
+  if (keyAlarm) return;
+  keyAlarm = true;
+  const body = `저장된 키(${paths.join(", ")})를 풀지 못해 그 키 없이 동작합니다(${reason}). 실계좌 거래 키가 들어 있으면 새 주문이 나가지 않고, 거래소에 걸어 둔 손절·익절은 그대로 작동합니다. 설정에서 키를 다시 넣어 주세요.`;
+  console.error("ChartDesk 키 오류:", body);
+  try {
+    notifyLocal?.("ChartDesk 키 오류", body);
+  } catch {}
+  screenerBroadcast("ChartDesk 키 오류", body).catch(() => {});
+}
+
+export async function readKeys() {
+  let keys;
+  try {
+    keys = JSON.parse(await readFile(keyFile, "utf8"));
   } catch {
     return {};
   }
+  if (!keys || typeof keys !== "object") return {};
+  const leaves = secretLeaves(keys);
+  if (protect && !sealBroken && leaves.some(([node, name]) => !node[name].startsWith(SEALED))) migrateKeys();
+  const sealed = leaves.filter(([node, name]) => node[name].startsWith(SEALED));
+  if (!sealed.length) return keys;
+  const raw = structuredClone(keys), failed = new Map();
+  for (const [node, name, path] of sealed) {
+    try {
+      if (!protect) throw new Error("이 실행 방식에서는 암호화된 키를 풀 수 없습니다");
+      const value = protect.decrypt(node[name].slice(SEALED.length));
+      if (typeof value !== "string" || !value) throw new Error("빈 값");
+      node[name] = value;
+    } catch (error) {
+      // OKX 키 묶음이나 텔레그램 설정처럼 한 덩어리로 쓰는 값은 반쪽만 남지 않게 덩어리째 뺀다.
+      const where = path.length > 2 ? path.slice(0, -1) : path;
+      failed.set(where.join("."), { path: where, reason: String(error?.message ?? error) });
+    }
+  }
+  if (!failed.size) {
+    keyAlarm = false;
+    return keys;
+  }
+  const at = (tree, path) => path.reduce((node, name) => node?.[name], tree);
+  const locked = [...failed.values()].map(({ path }) => ({ path, raw: at(raw, path) }));
+  for (const { path } of locked) delete at(keys, path.slice(0, -1))[path.at(-1)];
+  lockedOf.set(keys, locked);
+  keyTrouble([...failed.keys()], [...failed.values()][0].reason);
+  return keys;
 }
 
 async function readBody(req, limit = 2_000_000) {
@@ -482,8 +604,8 @@ async function handleAi(req, res, url) {
       return;
     }
     if (key.trim()) keys[provider] = key.trim();
-    else delete keys[provider];
-    await writeFile(keyFile, JSON.stringify(keys, null, 2), { mode: 0o600 });
+    else delete keys[provider], forget(keys, provider);
+    await writeKeys(keys);
     sendJson(res, 200, { connected: Boolean(keys[provider]) });
     return;
   }
@@ -589,6 +711,9 @@ function notifyStatus(notify) {
   };
 }
 
+// 서비스가 거절한 것(잘못된 토큰·대화방 등 4xx)은 다시 보내도 안 되므로 permanent로 표시한다. 끊김·시간 초과·429·5xx는 나중에 다시 보낸다.
+const refused = (status, message) => Object.assign(new Error(message), { permanent: status >= 400 && status < 500 && status !== 408 && status !== 429 });
+
 /** 메시지 서비스 하나에 보낸다. 실패하면 사람이 읽을 이유를 던진다. */
 async function deliver(channel, notify, text) {
   if (channel === "telegram") {
@@ -600,7 +725,7 @@ async function deliver(channel, notify, text) {
       signal: AbortSignal.timeout(10_000),
     });
     const body = await upstream.json().catch(() => ({}));
-    if (!upstream.ok || body.ok === false) throw new Error(body.description ?? `HTTP ${upstream.status}`);
+    if (!upstream.ok || body.ok === false) throw refused(upstream.status, body.description ?? `HTTP ${upstream.status}`);
     return;
   }
   const upstream = await fetch(notify.discord.webhook, {
@@ -609,7 +734,7 @@ async function deliver(channel, notify, text) {
     body: JSON.stringify({ content: text, username: "ChartDesk", allowed_mentions: { parse: [] } }),
     signal: AbortSignal.timeout(10_000),
   });
-  if (!upstream.ok) throw new Error(await upstreamError(upstream));
+  if (!upstream.ok) throw refused(upstream.status, await upstreamError(upstream));
 }
 
 /** 사진 한 장(PNG)을 설명과 함께 보낸다. */
@@ -621,13 +746,13 @@ async function deliverPhoto(channel, notify, { png, caption }) {
     form.append("photo", file, "chart.png");
     const upstream = await fetch(`${TELEGRAM_BASE}/bot${notify.telegram.token}/sendPhoto`, { method: "POST", body: form, signal: AbortSignal.timeout(20_000) });
     const body = await upstream.json().catch(() => ({}));
-    if (!upstream.ok || body.ok === false) throw new Error(body.description ?? `HTTP ${upstream.status}`);
+    if (!upstream.ok || body.ok === false) throw refused(upstream.status, body.description ?? `HTTP ${upstream.status}`);
     return;
   }
   form.append("payload_json", JSON.stringify({ content: caption.slice(0, 1900), username: "ChartDesk", allowed_mentions: { parse: [] } }));
   form.append("files[0]", file, "chart.png");
   const upstream = await fetch(notify.discord.webhook, { method: "POST", body: form, signal: AbortSignal.timeout(20_000) });
-  if (!upstream.ok) throw new Error(await upstreamError(upstream));
+  if (!upstream.ok) throw refused(upstream.status, await upstreamError(upstream));
 }
 
 /** 긴 글을 줄 경계에서 size자 이하 조각으로 나눈다(한 줄이 더 길면 그 줄만 자른다). */
@@ -645,8 +770,11 @@ export function chunks(text, size) {
   return [...parts, part];
 }
 
-/** 설정된 곳마다 보내고 결과를 { telegram: 'ok' | 'off' | 오류 문장, discord: … }로 돌려준다. photos: [{ png, caption }](또는 그 Promise)는 글 뒤에 사진으로. */
-async function broadcast(notify, title, body, photos = []) {
+/**
+ * 설정된 곳마다 보내고 결과를 { telegram: 'ok' | 'off' | 오류 문장, discord: … }로 돌려준다. photos: [{ png, caption }](또는 그 Promise)는 글 뒤에 사진으로.
+ * lost 배열을 주면 나중에 다시 보낼 만한 못 보낸 글을 { channel, text }로 담는다(사진은 설명만).
+ */
+export async function broadcast(notify, title, body, photos = [], lost = null) {
   const full = `${title ? `${title}\n` : ""}${body}`;
   const status = notifyStatus(notify);
   const result = {};
@@ -655,17 +783,90 @@ async function broadcast(notify, title, body, photos = []) {
       result[channel] = "off";
       return;
     }
+    // 매수 건마다 여러 줄이라 길어진다. 텔레그램은 4096자, 디스코드는 2000자까지 받는다.
+    const parts = chunks(full, CHUNK[channel]);
+    let sent = 0;
     try {
-      // 매수 건마다 여러 줄이라 길어진다. 텔레그램은 4096자, 디스코드는 2000자까지 받는다.
-      for (const part of chunks(full, channel === "telegram" ? 4000 : 1900)) await deliver(channel, notify, part);
+      for (; sent < parts.length; sent += 1) await deliver(channel, notify, parts[sent]);
       // 사진이 안 가도 글은 이미 갔으니 성공으로 두고 이유만 덧붙인다.
-      for (const photo of await photos) await deliverPhoto(channel, notify, photo).catch((error) => console.error("사진 전송:", error?.message ?? error));
+      for (const photo of await photos) {
+        await deliverPhoto(channel, notify, photo).catch((error) => {
+          console.error("사진 전송:", error?.message ?? error);
+          if (!error?.permanent) lost?.push({ channel, text: `(사진은 못 보냄) ${photo.caption}` });
+        });
+      }
       result[channel] = "ok";
     } catch (error) {
       result[channel] = String(error?.message ?? error);
+      // 이미 간 조각은 빼고 남은 조각만 보관한다.
+      if (!error?.permanent) for (const text of parts.slice(sent)) lost?.push({ channel, text });
     }
   }));
   return result;
+}
+
+// ---------- 못 보낸 알림 ----------
+// 다시 보내도 끝내 못 간 알림은 키 파일 옆 notify-queue.json에 { telegram: [{ at, text }], discord: […] }로 두고,
+// 1분마다(그리고 다른 알림이 간 직후) 오래된 것부터 `(지연 전송 · 원래 HH:MM)`을 붙여 다시 보낸다.
+const CHUNK = { telegram: 4000, discord: 1900 };
+const QUEUE_MAX = 200;
+const QUEUE_KEEP = 24 * 3600_000;
+const queueFile = () => join(dirname(keyFile), "notify-queue.json");
+// 읽고-고치고-쓰는 일이 겹치지 않게 한 줄로 세운다.
+let queueTurn = Promise.resolve();
+const inTurn = (work) => (queueTurn = queueTurn.then(work, work));
+
+async function loadQueue() {
+  try {
+    const queue = JSON.parse(await readFile(queueFile(), "utf8"));
+    return queue && typeof queue === "object" ? queue : {};
+  } catch {
+    return {};
+  }
+}
+async function saveQueue(queue) {
+  const file = queueFile(), temp = `${file}.tmp`;
+  await writeFile(temp, JSON.stringify(queue, null, 2));
+  await rename(temp, file);
+}
+
+/** 못 보낸 글 [{ channel, text }]을 보관한다. 채널마다 200개까지, 넘치면 오래된 것부터 버린다. */
+export function queueNotices(items, now = Date.now()) {
+  if (!items.length) return Promise.resolve();
+  return inTurn(async () => {
+    const queue = await loadQueue();
+    for (const { channel, text } of items) {
+      if (!Object.hasOwn(CHUNK, channel) || !text) continue;
+      queue[channel] = [...(Array.isArray(queue[channel]) ? queue[channel] : []), { at: now, text }].slice(-QUEUE_MAX);
+    }
+    await saveQueue(queue);
+  }).catch((error) => console.error("알림 보관:", error?.message ?? error));
+}
+
+/** 보관한 알림을 채널마다 순서대로 다시 보낸다. 24시간 지난 것은 버리고, 또 끊겨 있으면 거기서 멈춰 다음에 이어 보낸다. */
+export function flushNotifyQueue(now = Date.now()) {
+  return inTurn(async () => {
+    const queue = await loadQueue();
+    if (!Object.keys(CHUNK).some((channel) => queue[channel]?.length)) return;
+    const notify = notifyOf(await readKeys()), status = notifyStatus(notify);
+    for (const channel of Object.keys(CHUNK)) {
+      const list = (Array.isArray(queue[channel]) ? queue[channel] : []).filter((item) => now - item.at < QUEUE_KEEP);
+      // 연결을 지웠으면 24시간이 지날 때까지 두기만 한다.
+      while (status[channel].connected && list.length) {
+        const { at, text } = list[0], time = new Date(at);
+        const stamp = `${String(time.getHours()).padStart(2, "0")}:${String(time.getMinutes()).padStart(2, "0")}`;
+        try {
+          await deliver(channel, notify, `(지연 전송 · 원래 ${stamp})\n${text}`);
+        } catch (error) {
+          if (!error?.permanent) break;
+          console.error("지연 알림을 버립니다:", error?.message ?? error);
+        }
+        list.shift();
+      }
+      queue[channel] = list;
+    }
+    await saveQueue(queue);
+  }).catch((error) => console.error("지연 알림 전송:", error?.message ?? error));
 }
 
 async function handleNotify(req, res, url) {
@@ -679,7 +880,7 @@ async function handleNotify(req, res, url) {
   const route = `${req.method} ${url.pathname}`;
   const save = async () => {
     keys.notify = notify;
-    await writeFile(keyFile, JSON.stringify(keys, null, 2), { mode: 0o600 });
+    await writeKeys(keys);
   };
 
   if (route === "GET /api/notify/status") {
@@ -702,7 +903,7 @@ async function handleNotify(req, res, url) {
         // 다른 봇으로 바꾸면 그 봇이 찾은 대화 이름은 맞지 않는다.
         if (value !== notify.telegram.token) delete notify.telegram.chatName;
         if (value) notify.telegram.token = value;
-        else delete notify.telegram.token;
+        else delete notify.telegram.token, forget(keys, "notify.telegram");
       }
       if (typeof chatId === "string" || typeof chatId === "number") {
         const id = String(chatId).trim();
@@ -723,7 +924,7 @@ async function handleNotify(req, res, url) {
         return;
       }
       if (webhook) notify.discord = { webhook };
-      else delete notify.discord;
+      else delete notify.discord, forget(keys, "notify.discord");
     }
     await save();
     sendJson(res, 200, notifyStatus(notify));
@@ -827,13 +1028,16 @@ const screener = createScreener({
 async function screenerBroadcast(title, body, photos = []) {
   const notify = notifyOf(await readKeys());
   // 네트워크가 잠깐 끊겨 아무 데도 못 갔으면 10초, 60초 뒤 다시 보낸다. 한 곳이라도 갔으면 중복을 피하려고 그만둔다.
-  let result;
+  let result, lost;
   for (const wait of [0, 10_000, 60_000]) {
     if (wait) await new Promise((done) => setTimeout(done, wait));
-    result = await broadcast(notify, title, body, photos);
+    result = await broadcast(notify, title, body, photos, (lost = []));
     const states = Object.values(result);
     if (states.includes("ok") || states.every((s) => s === "off")) break;
   }
+  // 끝내 못 간 것은 보관해 두었다가 다시 보내고, 한 곳이라도 갔으면 통신이 돌아온 것이니 밀린 것을 바로 보낸다.
+  await queueNotices(lost);
+  if (Object.values(result).includes("ok")) flushNotifyQueue();
   // 보낸 결과를 남겨서 알림이 왜 안 왔는지 나중에 확인할 수 있게 한다.
   await appendFile(join(dirname(keyFile), "notify-log.txt"), `${new Date().toISOString()} ${title} ${JSON.stringify(result)}\n`).catch(() => {});
   return result;
@@ -850,8 +1054,8 @@ function announceLive(on, lines = []) {
 // ---------- 텔레그램 원격 조작 ----------
 // 알림을 받는 개인 대화(chatId, 1:1 대화만)에서 온 명령만 받는다. 앱이 꺼져 있던 동안 쌓인 5분 넘은 명령은 실행하지 않는다.
 // 정리는 실수로 누르지 않게 2분 안에 /정리확인을 한 번 더 보내야 한다. 데스크톱 앱에서만 돈다.
-export const TELEGRAM_HELP = ["ChartDesk 명령", "/현황 · 지금 실계좌 자산·보유·손익", "/멈춤 · 실계좌 새 진입을 멈춤(포지션과 손절·익절은 그대로)", "/정리 · 앱이 연 실계좌 포지션을 시장가로 정리(확인 한 번 더)", "/도움 · 이 목록"].join("\n");
-const COMMANDS = { "/현황": "status", "/status": "status", "/멈춤": "stop", "/stop": "stop", "/정리": "close", "/close": "close", "/정리확인": "confirm", "/confirm": "confirm", "/도움": "help", "/help": "help", "/start": "help" };
+export const TELEGRAM_HELP = ["ChartDesk 명령", "/현황 · 지금 실계좌 자산·보유·손익", "/멈춤 · 실계좌 새 진입을 멈춤(포지션과 손절·익절은 그대로)", "/정리 · 앱이 연 실계좌 포지션을 시장가로 정리(확인 한 번 더)", "/재개 · 낙폭 차단기를 풀고 고점을 지금 자산으로 다시 잡음", "/주간 · 지난 7일 실거래 대 백테스트", "/도움 · 이 목록"].join("\n");
+const COMMANDS = { "/현황": "status", "/status": "status", "/멈춤": "stop", "/stop": "stop", "/정리": "close", "/close": "close", "/정리확인": "confirm", "/confirm": "confirm", "/재개": "resume", "/resume": "resume", "/주간": "weekly", "/weekly": "weekly", "/도움": "help", "/help": "help", "/start": "help" };
 let closeAsked = 0;
 
 async function setLiveTrading(on) {
@@ -859,7 +1063,7 @@ async function setLiveTrading(on) {
   const was = Boolean(config.liveTrading);
   config.liveTrading = on && Boolean(config.okxTrade);
   keys.screener = config;
-  await writeFile(keyFile, JSON.stringify(keys, null, 2), { mode: 0o600 });
+  await writeKeys(keys);
   return was;
 }
 
@@ -890,6 +1094,14 @@ export async function telegramCommand(text, now = Date.now()) {
     await announceLive(false, ["텔레그램 /정리확인으로 정리했습니다.", ...lines]);
     return null;
   }
+  if (action === "weekly") {
+    await screener.weekly(now, { force: true });
+    return null;
+  }
+  if (action === "resume") {
+    await screener.resetBreaker(); // 결과 알림은 따로 간다. 실패하면 던져서 이유를 답장한다
+    return null;
+  }
   return TELEGRAM_HELP;
 }
 
@@ -905,7 +1117,7 @@ async function pollTelegram() {
       }
       const upstream = await fetch(`${TELEGRAM_BASE}/bot${tg.token}/getUpdates?timeout=50&offset=${offset}&allowed_updates=${encodeURIComponent('["message"]')}`, { signal: AbortSignal.timeout(65_000) });
       const body = await upstream.json().catch(() => ({}));
-      if (!upstream.ok || body.ok === false) throw new Error(body.description ?? `HTTP ${upstream.status}`);
+      if (!upstream.ok || body.ok === false) throw refused(upstream.status, body.description ?? `HTTP ${upstream.status}`);
       for (const update of body.result ?? []) {
         offset = update.update_id + 1;
         const message = update.message;
@@ -944,6 +1156,8 @@ async function screenerStatus(config) {
     positions: state.positions ?? [],
     history: (state.history ?? []).slice(-50),
     lastReport: state.lastReport ?? "",
+    journal: (state.journal ?? []).slice(-50).reverse(),
+    breaker: breakerView(config, state),
     coin: { lastBar: state.coin?.lastBar ?? null, positions: state.coin?.positions ?? [], pending: state.coin?.pending ?? [], lastReport: state.coin?.lastReport ?? "" },
   };
 }
@@ -985,7 +1199,7 @@ async function handleScreener(req, res, url) {
       else config.exposure = body.exposure;
     }
     if (body.okx === null) {
-      delete config.okx;
+      delete config.okx, forget(keys, "screener.okx");
       config.demoTrading = false;
     } else if (body.okx && typeof body.okx === "object") {
       const okx = Object.fromEntries(["key", "secret", "passphrase"].map((name) => [name, typeof body.okx[name] === "string" ? body.okx[name].trim() : ""]));
@@ -1006,7 +1220,7 @@ async function handleScreener(req, res, url) {
     // 실계좌 거래 키: 읽기+거래 권한만 받는다(출금 권한이 있으면 거절). okxTrade: null이면 지우고 실계좌 자동매매도 끈다.
     const wasLive = Boolean(config.liveTrading);
     if (body.okxTrade === null) {
-      delete config.okxTrade;
+      delete config.okxTrade, forget(keys, "screener.okxTrade");
       config.liveTrading = false;
     } else if (body.okxTrade && typeof body.okxTrade === "object") {
       const creds = Object.fromEntries(["key", "secret", "passphrase"].map((name) => [name, typeof body.okxTrade[name] === "string" ? body.okxTrade[name].trim() : ""]));
@@ -1025,7 +1239,7 @@ async function handleScreener(req, res, url) {
     if (typeof body.liveTrading === "boolean") config.liveTrading = body.liveTrading;
     if (config.liveTrading && !config.okxTrade) config.liveTrading = false;
     keys.screener = config;
-    await writeFile(keyFile, JSON.stringify(keys, null, 2), { mode: 0o600 });
+    await writeKeys(keys);
     if (Boolean(config.enabled) !== wasEnabled) screener.announce(Boolean(config.enabled), config.enabled ? "설정에서 켬" : "설정에서 끔").catch(() => {});
     if (Boolean(config.liveTrading) !== wasLive) announceLive(Boolean(config.liveTrading)).catch(() => {});
     sendJson(res, 200, await screenerStatus(config));
@@ -1038,10 +1252,34 @@ async function handleScreener(req, res, url) {
     const wasLive = Boolean(config.liveTrading);
     config.liveTrading = false;
     keys.screener = config;
-    await writeFile(keyFile, JSON.stringify(keys, null, 2), { mode: 0o600 });
+    await writeKeys(keys);
     const lines = await screener.stopLive({ closeAll: body?.closeAll === true });
     if (wasLive || lines.length) await announceLive(false, lines).catch(() => {});
     sendJson(res, 200, { ...(await screenerStatus(config)), lines });
+    return;
+  }
+
+  // 낙폭 차단기 다시 시작: 고점을 지금 자산으로 다시 잡고 새 진입을 다시 허용한다.
+  if (route === "POST /api/screener/breaker/reset") {
+    try {
+      await screener.resetBreaker();
+    } catch (error) {
+      sendJson(res, 400, { error: String(error?.message ?? error) });
+      return;
+    }
+    sendJson(res, 200, await screenerStatus(config));
+    return;
+  }
+
+  // 실계좌 금액 미리보기: 지금(또는 고른) 설정으로 진입 1회에 얼마를 넣는지. 주문은 내지 않고 키는 돌려주지 않는다.
+  if (route === "GET /api/screener/live/preview") {
+    const exposure = url.searchParams.get("exposure"), preset = url.searchParams.get("preset");
+    const picked = exposure === null ? undefined : EXPOSURES.find((e) => String(e.value) === exposure)?.value;
+    if ((exposure !== null && picked === undefined) || (preset !== null && !PRESETS[preset])) {
+      sendJson(res, 400, { error: exposure !== null && picked === undefined ? "없는 노출 배수입니다" : "없는 운용 방식입니다" });
+      return;
+    }
+    sendJson(res, 200, await livePreview(config, { exposure: picked, preset: preset ?? undefined }));
     return;
   }
 
@@ -1080,14 +1318,14 @@ async function handleScreener(req, res, url) {
     }
     config.okxRead = creds;
     keys.screener = config;
-    await writeFile(keyFile, JSON.stringify(keys, null, 2), { mode: 0o600 });
+    await writeKeys(keys);
     sendJson(res, 200, await readAccountStatus(creds));
     return;
   }
   if (route === "DELETE /api/screener/account") {
-    delete config.okxRead;
+    delete config.okxRead, forget(keys, "screener.okxRead");
     keys.screener = config;
-    await writeFile(keyFile, JSON.stringify(keys, null, 2), { mode: 0o600 });
+    await writeKeys(keys);
     sendJson(res, 200, { connected: false });
     return;
   }
@@ -1185,11 +1423,19 @@ const server = createServer(async (req, res) => {
 });
 
 /** 서버를 띄운다. 127.0.0.1에서만 듣는다. */
-export function startServer(options = {}) {
-  port = options.port ?? 5173;
+/** 키 파일 위치와 암호화 도구 등을 정한다. protect: { encrypt(글) → base64, decrypt(base64) → 글 }가 있으면 비밀 값을 암호화해 저장한다. */
+export function configure(options = {}) {
   keyFile = options.keyFile ?? keyFile;
+  protect = options.protect ?? null;
   notifyLocal = options.notifyLocal ?? null;
   renderImage = options.renderImage ?? null;
+  sealBroken = keyAlarm = false;
+}
+
+export function startServer(options = {}) {
+  port = options.port ?? 5173;
+  configure(options);
+  setInterval(flushNotifyQueue, 60_000).unref();
   return new Promise((done, fail) => {
     server.once("error", fail);
     server.listen(port, "127.0.0.1", () => {

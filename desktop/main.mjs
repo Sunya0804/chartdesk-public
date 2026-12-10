@@ -1,6 +1,6 @@
 // 데스크톱 앱. server.mjs를 이 프로세스 안에서 띄우고 그 주소를 창에 연다.
 // 새 버전은 GitHub Releases(Sunya0804/chartdesk-public)에서 받는다.
-import { app, BrowserWindow, dialog, ipcMain, Menu, Notification, powerSaveBlocker, session, shell, Tray } from "electron";
+import { app, BrowserWindow, dialog, ipcMain, Menu, Notification, powerSaveBlocker, safeStorage, session, shell, Tray } from "electron";
 import electronUpdater from "electron-updater";
 import { appendFile, readFile } from "node:fs/promises";
 import { join } from "node:path";
@@ -259,6 +259,10 @@ if (!app.requestSingleInstanceLock()) {
         notifyLocal: (title, body) => Notification.isSupported() && new Notification({ title, body }).show(),
         renderImage: (svg) => svgToPng(BrowserWindow, svg),
         telegramCommands: true,
+        // 키 파일의 비밀 값을 윈도우 계정에 묶어 암호화한다(다른 PC·다른 계정에서는 풀리지 않는다). 쓸 수 없는 환경이면 평문 그대로.
+        protect: safeStorage.isEncryptionAvailable()
+          ? { encrypt: (text) => safeStorage.encryptString(text).toString("base64"), decrypt: (data) => safeStorage.decryptString(Buffer.from(data, "base64")) }
+          : undefined,
       }));
     } catch (error) {
       dialog.showErrorBox("ChartDesk를 시작하지 못했습니다", `포트 ${PORT}을 쓸 수 없습니다. 다른 프로그램이 쓰고 있는지 확인하세요.\n\n${error?.message ?? error}`);

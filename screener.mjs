@@ -5,6 +5,7 @@
 // 안드로이드 앱(android/.../Screener.java)이 같은 규칙을 Java로 옮겨 쓴다. 규칙을 바꾸면 둘 다 고친다.
 import { createHmac } from "node:crypto";
 import { fmtPrice, signalChartSvg } from "./signal-chart.mjs";
+import { createWeekly } from "./screener-weekly.mjs";
 import { BAR, COINS, COIN_RULES, ICT_COINS, amountLine, atrOf, coinChartSvg, evaluateCoins, formatCoinReport, loadCoin, loadMinutes, openFromEntry, watchCoins } from "./screener-coins.mjs";
 
 export const SECTORS = {
@@ -290,6 +291,43 @@ export function presetOf(config) {
   if (scale === 1) return base;
   return { ...base, size: base.size * scale, ...(base.coin ? { coin: { ...base.coin, size: base.coin.size * scale } } : {}) };
 }
+const leverOf = (config) => Math.max(1, Math.ceil(exposureOf(presetOf(config)) - 1e-9));
+/** 진입 1회 명목 금액(USDT). 실제 주문과 미리보기가 같이 쓴다. */
+const budgetOf = (equity, size, limits = null) => equity * Math.min(size, limits?.maxEntry ?? Infinity);
+/** 그 금액으로 살 수 있는 계약 수(수량 단위로 내림). */
+const contractsOf = (budget, price, spec) => Math.floor(budget / (price * Number(spec.ctVal)) / Number(spec.lotSz) + 1e-9) * Number(spec.lotSz);
+
+// ---------- 계좌 낙폭 차단기 ----------
+// 실계좌 USDT 자산(평가손익 포함)이 고점에서 이만큼 빠지면 새 진입만 멈춘다(청산·손절·익절은 계속).
+// 백테스트 최대 낙폭(33/22/12%)보다 조금 넉넉해 정상 하락에선 안 걸리고 고장·폭락만 잡는다. 60%에서 주의 알림 한 번.
+export const BREAKER_LIMITS = { full: 0.35, 2: 0.25, 1: 0.15 };
+export const breakerLimit = (config) => BREAKER_LIMITS[typeof config.exposure === "number" ? config.exposure : "full"] ?? BREAKER_LIMITS.full;
+/** 새 자산으로 차단기 상태를 갱신한다(입출력 없음). alerts: 이번에 처음 넘은 단계의 알림 글. */
+export function breakerStep(prev, equity, limit, now = Date.now()) {
+  const b = { peak: 0, equity: 0, warned: false, tripped: false, trippedAt: null, ...prev }, alerts = [];
+  if (!(equity > 0)) return { breaker: b, alerts }; // 못 읽은 값으로 차단하지 않는다
+  b.equity = equity;
+  if (equity > b.peak) {
+    b.peak = equity;
+    if (!b.tripped) b.warned = false; // 고점을 새로 쓰면 주의 알림을 다시 무장
+  }
+  const drawdown = 1 - equity / b.peak, text = `자산 ${equity.toFixed(2)} USDT · 고점 ${b.peak.toFixed(2)} USDT 대비 −${(drawdown * 100).toFixed(1)}% (한도 −${limit * 100}%)`;
+  if (!b.tripped && drawdown >= limit) {
+    Object.assign(b, { tripped: true, warned: true, trippedAt: now });
+    alerts.push(`🧯 낙폭 차단기 작동 · ${text}\n실계좌 새 진입을 멈춥니다. 청산·손절·익절은 계속합니다. 다시 시작하려면 텔레그램 /재개 또는 앱의 차단 해제.`);
+  } else if (!b.warned && drawdown >= limit * 0.6) {
+    b.warned = true;
+    alerts.push(`⚠️ 낙폭 주의 · ${text}\n한도에 닿으면 실계좌 새 진입을 멈춥니다.`);
+  }
+  return { breaker: b, alerts };
+}
+/** 화면에 돌려줄 차단기 상태. 아직 자산을 읽은 적이 없으면 null. */
+export function breakerView(config, state) {
+  const b = state?.breaker;
+  if (!config?.okxTrade?.key || !(b?.peak > 0)) return null;
+  return { limit: breakerLimit(config), peak: b.peak, equity: b.equity, drawdown: Math.max(0, 1 - b.equity / b.peak), warned: Boolean(b.warned), tripped: Boolean(b.tripped), trippedAt: b.trippedAt ?? null };
+}
+
 const pickKey = (c) => ({ key: c.key, secret: c.secret, passphrase: c.passphrase });
 export const liveCreds = (c) => (c?.key ? { ...pickKey(c), live: true } : null);
 export const demoCreds = (c) => (c?.key ? { ...pickKey(c), live: false } : null);
@@ -348,22 +386,63 @@ async function instrument(sym) {
   return spec;
 }
 
+/** 미리보기용: 무기한 선물 규격을 한 번에 받아 둔다(종목마다 묻지 않게). */
+async function loadSpecs() {
+  const upstream = await fetch(`${OKX}/api/v5/public/instruments?instType=SWAP`, { signal: AbortSignal.timeout(10_000) });
+  for (const spec of (await upstream.json()).data ?? []) if (String(spec.instId).endsWith("-USDT-SWAP")) specs.set(spec.instId.slice(0, -10), spec);
+}
+
+/**
+ * 실계좌 금액 미리보기. 진입 1회 명목 금액은 주문과 같은 식(budgetOf·contractsOf)으로 낸다. 키는 돌려주지 않는다.
+ * tooSmall: OKX 최소 수량 때문에 그 금액으로 못 사는 종목과 필요한 최소 금액.
+ */
+export async function livePreview(config, { exposure, preset } = {}) {
+  const creds = liveCreds(config.okxTrade);
+  if (!creds) return { error: "거래 키 없음" };
+  const view = { ...config, ...(preset ? { preset } : {}), ...(exposure === undefined ? {} : { exposure }) };
+  const p = presetOf(view), lever = leverOf(view);
+  const out = { equity: null, exposure: typeof view.exposure === "number" ? view.exposure : "full", preset: PRESETS[view.preset] ? view.preset : "balanced", stock: null, coin: null, tooSmall: [] };
+  try {
+    const equity = (await demoAccount(creds)).equity;
+    const side = (part) => ({ perEntry: budgetOf(equity, part.size, LIVE_LIMITS), lever, slots: part.max });
+    Object.assign(out, { equity, stock: { ...side(p), ibsLever: Math.min(lever, STRATEGIES.ibs.maxLever) }, coin: p.coin ? side(p.coin) : null });
+    const [prices] = await Promise.all([okxPrices(), loadSpecs()]);
+    const check = (syms, budget) => {
+      for (const sym of syms) {
+        const spec = specs.get(sym), price = prices[sym];
+        if (spec && price && !(contractsOf(budget, price, spec) >= Number(spec.minSz))) out.tooSmall.push({ sym, minUsdt: Number(spec.minSz) * Number(spec.ctVal) * price });
+      }
+    };
+    check(SYMBOLS, out.stock.perEntry);
+    check(ICT_COINS, (out.coin ?? out.stock).perEntry); // 코인 비중이 따로 없는 방식은 주식과 같은 금액
+  } catch (error) {
+    out.error = String(error?.message ?? error);
+  }
+  return out;
+}
+
 /**
  * 주문 도우미(모의·실계좌 공용, credentials.live로 갈린다). 격리 마진, 레버리지는 최대 노출만큼(최소 2배)이라 포지션마다 증거금이 자산의 1/max 안팎이 된다.
  * lever: 거래소 레버리지(격리). 전체 노출 배수를 올림해서 모든 자리가 차도 증거금 합이 자산을 넘지 않게 한다.
  * limits(실계좌만): 진입 금액을 자산×maxEntry 안으로 줄이고, 그날 손실이 자산×dailyLoss면 새 진입을 막는다.
  * open(): 진입(시장가 또는 지정가, 손절·익절을 같이 건다). close(): 우리가 연 수량만 줄이기 주문으로 정리하고 우리가 건 예약 주문을 지운다.
  */
-async function demoTrader(credentials, preset, { lever = 1, limits = null } = {}) {
+async function demoTrader(credentials, preset, { lever = 1, limits = null, guard = null } = {}) {
   const account = await demoAccount(credentials), lines = [], name = credentials.live ? "실계좌" : "모의";
+  // guard(실계좌만): 낙폭 차단기. 방금 읽은 자산으로 갱신한다(자산을 따로 더 묻지 않는다).
+  if (guard) {
+    const step = breakerStep(guard.state, account.equity, guard.limit, guard.now);
+    guard.state = step.breaker;
+    guard.alerts.push(...step.alerts);
+  }
+  let blocked = null, lastError = null; // 새 진입을 막은 이유 / 마지막 주문 실패 글(신호 처리 내역용)
   const hedge = account.posMode === "long_short_mode";
   const sideOf = (dir) => (hedge ? { posSide: dir > 0 ? "long" : "short" } : {});
   const tag = () => `cd${Date.now().toString(36)}${Math.random().toString(36).slice(2, 8)}`;
 
   async function open({ sym, dir, price, limit = null, tp = null, sl = null, maxLever = Infinity }) {
-    const spec = await instrument(sym), lot = Number(spec.lotSz);
-    const budget = account.equity * Math.min(preset.size, limits?.maxEntry ?? Infinity);
-    const sz = Math.floor(budget / (price * Number(spec.ctVal)) / lot + 1e-9) * lot;
+    const spec = await instrument(sym);
+    const sz = contractsOf(budgetOf(account.equity, preset.size, limits), price, spec);
     if (!(sz >= Number(spec.minSz))) throw new Error(`수량 ${sz}이 최소 ${spec.minSz}보다 작습니다`);
     const text = sz.toFixed(decimals(spec.lotSz)), id = tag();
     await okx(credentials, "POST", "/api/v5/account/set-leverage", { instId: instId(sym), lever: String(Math.min(lever, maxLever, Number(spec.lever) || lever)), mgnMode: "isolated", ...sideOf(dir) });
@@ -434,15 +513,23 @@ async function demoTrader(credentials, preset, { lever = 1, limits = null } = {}
     return stop;
   }
 
-  /** 실계좌 하루 손실 한도. 손익을 못 읽으면 안전하게 새 진입을 막는다. */
+  /** 실계좌 새 진입 허용 여부: 낙폭 차단기와 하루 손실 한도. 손익을 못 읽으면 안전하게 새 진입을 막는다. */
   async function underLossLimit() {
+    if (guard?.state.tripped) {
+      blocked = "낙폭 차단";
+      const line = `${name} 낙폭 차단기가 작동 중이라 새 진입을 멈춥니다(고점 ${guard.state.peak.toFixed(2)} → ${account.equity.toFixed(2)} USDT). 다시 시작: 텔레그램 /재개`;
+      if (!lines.includes(line)) lines.push(line);
+      return false;
+    }
     if (!limits) return true;
     try {
       const pnl = await realizedToday(credentials);
       const cap = account.equity * limits.dailyLoss;
       if (pnl > -cap) return true;
+      blocked = "하루 손실 한도";
       lines.push(`${name} 오늘 확정 손익 ${pnl.toFixed(2)} USDT로 하루 손실 한도(자산의 ${limits.dailyLoss * 100}%, −${cap.toFixed(2)} USDT)에 닿아 새 진입을 멈춥니다`);
     } catch (error) {
+      blocked = "오늘 손익 조회 실패";
       lines.push(`${name} 오늘 손익을 못 읽어 새 진입을 건너뜁니다: ${error.message}`);
     }
     return false;
@@ -468,25 +555,26 @@ async function demoTrader(credentials, preset, { lever = 1, limits = null } = {}
       lines.push(`${name} ${label}`);
       return value;
     } catch (error) {
+      lastError = error.message;
       lines.push(`${name} ${label} 실패: ${error.message}`);
       return null;
     }
   }
 
-  return { name, equity: account.equity, lines, open, trail, close, cancel, restop, underLossLimit, attempt };
+  return { name, equity: account.equity, lines, open, trail, close, cancel, restop, underLossLimit, attempt, pendingOf, get blocked() { return blocked; }, get lastError() { return lastError; } };
 }
 
 /**
  * 주문할 계좌 묶음. active: 새 진입을 넣을 계좌(실계좌를 켰으면 실계좌, 아니면 모의를 켰을 때 모의, 둘 다 아니면 없음).
  * 이미 연 포지션의 청산·손절 이동은 그 포지션을 연 계좌(demo.acct)로 한다. 계좌마다 도우미는 한 번만 만든다.
  */
-export function desk(config, preset) {
+export function desk(config, preset, guard = null) {
   const creds = { live: liveCreds(config.okxTrade), demo: demoCreds(config.okx) };
   const active = config.liveTrading && creds.live ? "live" : config.demoTrading && creds.demo ? "demo" : null;
-  const cache = {}, lever = Math.max(1, Math.ceil(exposureOf(presetOf(config)) - 1e-9));
+  const cache = {}, lever = leverOf(config), notes = new Map(); // notes: 신호(entry·exit 객체) → { result, reason }
   const of = (acct = "demo") => {
     if (!creds[acct]) return Promise.resolve(null);
-    cache[acct] ??= demoTrader(creds[acct], preset, { lever, limits: acct === "live" ? LIVE_LIMITS : null })
+    cache[acct] ??= demoTrader(creds[acct], preset, { lever, limits: acct === "live" ? LIVE_LIMITS : null, guard: acct === "live" ? guard : null })
       .catch((error) => ({ failed: true, lines: [`${acct === "live" ? "실계좌" : "모의"} 계좌 연결 실패: ${error.message}`] }));
     return cache[acct];
   };
@@ -502,16 +590,24 @@ export function desk(config, preset) {
     if (main && !main.failed) lines.push(`${main.name} 계좌 자산 ${main.equity.toFixed(2)} USDT`);
     return lines.length ? { lines } : null;
   }
-  return { active, creds, of, usable, summary };
+  return { active, creds, of, usable, summary, notes, guard };
 }
+
+/** 새 진입을 통째로 못 넣은 이유. */
+const blockNote = (d, t) => (!d.active ? { result: "skipped", reason: "자동매매 꺼짐" } : !t ? { result: "failed", reason: "계좌 연결 실패" } : { result: "skipped", reason: t.blocked });
+const failNote = (t) => (!t ? { result: "failed", reason: "계좌 연결 실패" } : /최소/.test(t.lastError ?? "") ? { result: "skipped", reason: "최소 수량 미달" } : { result: "failed", reason: t.lastError ?? "주문 실패" });
 
 /** 주식: 매도 → 추세 손절 올리기 → 새 매수(추세는 손절, IBS는 매도 지정가를 거래소에 같이 건다). 주문 정보는 entries[i].demo에 적는다. */
 export async function stockOrders(d, { exits, entries, keep = [], stopLines = {}, prices = {} }) {
   for (const x of exits) {
-    if (!x.demo?.sz || !d.creds[x.demo.acct ?? "demo"]) continue; // 키를 지운 계좌의 포지션은 앱이 관리할 수 없다
+    if (!x.demo?.sz) continue;
+    if (!d.creds[x.demo.acct ?? "demo"]) { // 키를 지운 계좌의 포지션은 앱이 관리할 수 없다
+      d.notes.set(x, { result: "skipped", reason: "계좌 키 없음" });
+      continue;
+    }
     const t = await d.usable(x.demo.acct);
     // 못 판 포지션은 closeFailed로 표시해 장부에 남긴다(거래소에 아직 있으므로).
-    if (!(t && (await t.attempt(`매도 ${x.sym} ${x.demo.sz}계약`, () => t.close({ sym: x.sym, dir: 1, demo: x.demo }))))) x.closeFailed = true;
+    if (!(t && (await t.attempt(`매도 ${x.sym} ${x.demo.sz}계약`, () => t.close({ sym: x.sym, dir: 1, demo: x.demo }))))) (x.closeFailed = true), d.notes.set(x, failNote(t));
   }
   for (const p of keep) {
     const stop = stopLines[p.sym] * 0.98;
@@ -519,14 +615,15 @@ export async function stockOrders(d, { exits, entries, keep = [], stopLines = {}
     const t = await d.usable(p.demo.acct);
     if (t && (await t.attempt(`손절 올림 ${p.sym} → ${fmt(stop)}`, () => t.restop({ sym: p.sym, demo: p.demo, stop })))) p.demo.stop = stop;
   }
-  const t = entries.length && d.active && (await d.usable(d.active));
-  if (!t || !(await t.underLossLimit())) return;
+  const t = (entries.length && d.active && (await d.usable(d.active))) || null;
+  if (!t || !(await t.underLossLimit())) return entries.forEach((e) => d.notes.set(e, blockNote(d, t)));
   for (const e of entries) {
     const guard = e.kind === "trend" ? { sl: e.stopLine * 0.98 } : { tp: e.target + STRATEGIES.ibs.limitAtr * e.atr };
     // 레버리지는 종목 단위라, 같은 종목을 IBS로 들고 있으면 추세 진입도 IBS 한도를 따른다(올리면 IBS 쪽 청산선이 다시 가까워진다).
     const ibsHeld = e.kind === "ibs" || keep.some((p) => p.sym === e.sym && p.kind === "ibs" && p.demo?.acct === d.active);
     const demo = await t.attempt(`매수 ${e.sym}`, () => t.open({ sym: e.sym, dir: 1, price: prices[e.sym] ?? e.price, ...guard, ...(ibsHeld ? { maxLever: STRATEGIES.ibs.maxLever } : {}) }));
     if (demo) e.demo = demo;
+    else d.notes.set(e, failNote(t));
   }
 }
 
@@ -536,7 +633,7 @@ export async function coinOrders(d, result) {
     for (const [demo, label] of [[x.demo, `청산 ${x.sym}`], [x.added?.demo, `청산 ${x.sym} 불타기분`]]) {
       if (!demo || !d.creds[demo.acct ?? "demo"]) continue;
       const t = await d.usable(demo.acct);
-      if (!(t && (await t.attempt(label, () => t.close({ ...x, demo }))))) x.closeFailed = true;
+      if (!(t && (await t.attempt(label, () => t.close({ ...x, demo }))))) (x.closeFailed = true), d.notes.set(x, failNote(t));
     }
   }
   for (const c of result.cancels) {
@@ -560,12 +657,15 @@ export async function coinOrders(d, result) {
       if (await t.attempt(`추적 손절 ${p.sym} 불타기분`, () => t.trail({ ...p, demo: p.added.demo, distance }).then(() => true))) p.added.demo.trail = true;
     }
   }
-  const t = result.entries.length && d.active && (await d.usable(d.active));
-  if (!t || !(await t.underLossLimit())) return;
+  const t = (result.entries.length && d.active && (await d.usable(d.active))) || null;
+  if (!t || !(await t.underLossLimit())) return result.entries.forEach((e) => d.notes.set(e, blockNote(d, t)));
   for (const e of result.entries) {
     const label = `${e.limit ? "지정가 " : ""}${e.dir > 0 ? "매수" : "매도"} ${e.sym}`;
     const demo = await t.attempt(label, () => t.open({ sym: e.sym, dir: e.dir, price: e.entry, limit: e.limit ? e.entry : null, tp: e.tp, sl: e.stop }));
-    if (!demo) continue;
+    if (!demo) {
+      d.notes.set(e, failNote(t));
+      continue;
+    }
     e.demo = demo;
     if (e.kind === "lshape") await t.attempt(`추적 손절 ${e.sym}`, () => t.trail({ sym: e.sym, dir: 1, demo, distance: 4 * e.atr }));
   }
@@ -685,6 +785,30 @@ export function createScreener({ settings, loadState, saveState, broadcast, noti
     return next;
   };
 
+  // 낙폭 차단기: 실계좌 자동매매가 켜져 있을 때만 잰다. 주문 도우미가 자산을 읽을 때 상태를 갱신하고, 여기서 저장·알림한다.
+  const guardOf = (config, state, now) => (config.liveTrading && config.okxTrade?.key ? { state: { ...state.breaker }, limit: breakerLimit(config), now, alerts: [] } : null);
+  const withGuard = (state, guard) => (guard ? { ...state, breaker: guard.state } : state);
+  const tellGuard = async (guard) => {
+    for (const text of guard?.alerts.splice(0) ?? []) await Promise.resolve(broadcast("ChartDesk 낙폭 차단기", text)).catch(() => {});
+  };
+  /** 신호 처리 내역(journal) 줄. hold: 주문을 아예 시도하지 않은 이유(늦은 신호·주문 끊김). */
+  function journalRows(d, { now, market, nameOf, priceOf, entries, skipped, exits, hold }) {
+    const row = (signal, action, rest) => ({ time: now, market, sym: signal.sym, strategy: nameOf(signal), action, ...rest });
+    return [
+      ...exits.map((x) => {
+        const note = d.notes.get(x), has = Boolean(x.demo?.sz || x.added?.demo?.sz);
+        return row(x, "exit", note ? { ...note, acct: x.demo?.acct ?? x.added?.demo?.acct ?? null } : has ? { result: "ordered", reason: "주문함", acct: x.demo?.acct ?? x.added.demo.acct, size: x.demo?.sz ?? x.added.demo.sz, price: x.exit } : { result: "skipped", reason: "걸린 주문 없음(신호만 기록)", acct: null, price: x.exit });
+      }),
+      ...entries.map((e) => {
+        if (e.demo) return row(e, "entry", { result: "ordered", reason: "주문함", acct: e.demo.acct, size: e.demo.sz, price: priceOf(e) });
+        const note = !d.active ? blockNote(d, null) : hold ? { result: "skipped", reason: hold } : d.notes.get(e) ?? { result: "failed", reason: "자동매매 오류" };
+        return row(e, "entry", { ...note, acct: d.active, price: priceOf(e) });
+      }),
+      ...skipped.map((e) => row(e, "entry", { result: "skipped", reason: "자리 없음", acct: d.active, price: priceOf(e) })),
+    ];
+  }
+  const journalOf = (state, rows) => [...(state.journal ?? []), ...rows].slice(-200);
+
   async function stocks({ manual }) {
     const config = await settings();
     const state = await loadState();
@@ -706,7 +830,7 @@ export function createScreener({ settings, loadState, saveState, broadcast, noti
     // 지금 확인(manual)은 주문 없이 미리보기만. 주문은 자동 확인만 낸다.
     if (manual || !fresh || !state.lastDay) return { fresh: false, session, preview: formatReport({ session, result, preset, prices, taken, account: await account(config) }), failed };
 
-    const d = desk(config, preset);
+    const guard = guardOf(config, state, now), d = desk(config, preset, guard);
     const stopLines = Object.fromEntries(result.holding.filter((h) => h.stopLine).map((h) => [h.sym, h.stopLine]));
     const lateHours = (now / 1000 - (spy.at(-1).time + 6.5 * 3600)) / 3600; // 일봉 시각은 09:30 개장, 정규장은 6시간 30분
     const late = lateHours > LATE.stockHours;
@@ -723,7 +847,9 @@ export function createScreener({ settings, loadState, saveState, broadcast, noti
     if (failed.length) report += `\n일봉을 못 받은 종목: ${failed.join(", ")}`;
     const positions = [...result.keep, ...unsold.map(unexit), ...result.entries.map((e) => ({ sym: e.sym, kind: e.kind, day: e.day, lastDay: e.day, entry: e.price, held: 0, ...(e.demo ? { demo: e.demo } : {}) }))];
     const history = [...(state.history ?? []), ...result.exits.filter((x) => !x.closeFailed).map(({ sym, kind, day, lastDay, entry, exit, ret, why }) => ({ sym, kind, day, exitDay: lastDay, entry, exit, ret, why }))].slice(-300);
-    await saveState({ ...state, lastDay: session, lastRun: now, positions, history, lastReport: report });
+    const journal = journalOf(state, journalRows(d, { now, market: "stock", nameOf: (s) => STRATEGIES[s.kind].name, priceOf: (e) => prices[e.sym] ?? e.price, entries: result.entries, skipped: result.skipped, exits: result.exits, hold: late ? "늦은 신호" : cut ? "주문 끊김" : null }));
+    await saveState(withGuard({ ...state, lastDay: session, lastRun: now, positions, history, journal, lastReport: report }, guard));
+    await tellGuard(guard);
     const title = `ChartDesk 주식선물 신호 · 매수 ${result.entries.length} 매도 ${result.exits.length}`;
     const sent = await broadcast(title, report, charts(result.entries, (e) => stockChartSvg(e, series[e.sym])));
     if (result.entries.length || result.exits.length) notifyLocal?.(title, [...result.entries.map((e) => `매수 ${e.sym}`), ...result.exits.map((x) => `매도 ${x.sym}`)].join(" · "));
@@ -751,7 +877,7 @@ export function createScreener({ settings, loadState, saveState, broadcast, noti
     const used = () => (shared ? state.positions?.length ?? 0 : 0) + result.keep.length + result.keep.filter((p) => p.added).length + result.waiting.length + result.entries.length;
     if (manual || !fresh || !book.lastBar) return { fresh: false, lastBar, preview: formatCoinReport(result, used(), preset, await account(config)), failed };
 
-    const d = desk(config, coinPreset);
+    const guard = guardOf(config, state, now), d = desk(config, coinPreset, guard);
     const lateHours = (now / 1000 - (result.last + BAR)) / 3600;
     const late = lateHours > LATE.coinHours;
     const cut = state.ordering?.coin === result.last;
@@ -772,7 +898,9 @@ export function createScreener({ settings, loadState, saveState, broadcast, noti
     if (failed.length) report += `\n4시간봉을 못 받은 코인: ${failed.join(", ")}`;
     coin.lastReport = report;
     const history = [...(state.history ?? []), ...result.exits.filter((x) => !x.closeFailed).map((x) => ({ sym: x.sym, kind: x.kind, coin: true, day: new Date(x.opened * 1000).toISOString(), exitDay: new Date(x.lastBar * 1000).toISOString(), entry: x.entry, exit: x.exit, ret: x.ret, ...(x.added ? { addRet: x.addRet } : {}), why: x.why }))].slice(-300);
-    await saveState({ ...state, coin, history });
+    const journal = journalOf(state, journalRows(d, { now, market: "coin", nameOf: (s) => COIN_RULES[s.kind]?.name ?? s.kind, priceOf: (e) => e.entry, entries: result.entries, skipped: result.skipped, exits: result.exits, hold: late ? "늦은 신호" : cut ? "주문 끊김" : null }));
+    await saveState(withGuard({ ...state, coin, history, journal }, guard));
+    await tellGuard(guard);
     // 4시간마다 오므로 새 일이 있을 때만 알린다.
     const happened = result.exits.length + result.fills.length + result.cancels.length + result.entries.length;
     if (!happened) return { fresh: true, lastBar, report };
@@ -795,13 +923,15 @@ export function createScreener({ settings, loadState, saveState, broadcast, noti
     const free = coinPreset.max - (preset.coin ? 0 : state.positions?.length ?? 0) - book.positions.length - book.positions.filter((p) => p.added).length - (book.pending?.length ?? 0);
     const { alerts, adds } = watchCoins(book, minutes, { pyramid: coinPreset.pyramid ?? 0, free });
     if (!alerts.length) return;
-    let lines = alerts;
+    let lines = alerts, guard = null;
     if (adds.length) {
-      const d = desk(config, coinPreset);
+      guard = guardOf(config, state, Date.now());
+      const d = desk(config, coinPreset, guard);
       const demo = await coinOrders(d, { exits: [], cancels: [], keep: adds, entries: [] }).then(() => d.summary(), (error) => ({ lines: [`자동매매 오류: ${error.message}`] }));
       if (demo) lines = [...alerts, ...demo.lines];
     }
-    await saveState({ ...state, coin: book });
+    await saveState(withGuard({ ...state, coin: book }, guard));
+    await tellGuard(guard);
     const title = `ChartDesk 코인 가격 도달 · ${alerts.length}건`;
     await broadcast(title, lines.join("\n"));
     notifyLocal?.(title, alerts.join(" · "));
@@ -858,10 +988,37 @@ export function createScreener({ settings, loadState, saveState, broadcast, noti
     lines.push(onlyLedger.length || onlyExchange.length ? "🔎 장부·거래소 대조: 다름" : `🔎 장부·거래소 대조: 일치 (${ledger.size}종목)`);
     if (onlyLedger.length) lines.push(`· 장부에만 있음: ${onlyLedger.join(", ")} (거래소 손절·익절로 이미 정리됐을 수 있음)`);
     if (onlyExchange.length) lines.push(`· 거래소에만 있음: ${onlyExchange.join(", ")} (직접 매매했거나 앱이 모르는 포지션)`);
+    // 보호 주문 점검: 장부의 실계좌 포지션마다 우리가 건 손절·추적(IBS는 매도 지정가)이 거래소에 실제로 남아 있는지 본다.
+    // 거래소에 없는 포지션은 위 대조에서 이미 알렸으므로 뺀다. 주문 도우미가 자산을 읽으면서 낙폭 차단기도 같이 갱신한다.
+    const guard = guardOf(config, state, now);
+    const t = await desk(config, presetOf(config), guard).of("live");
+    const guarded = [
+      ...(state.positions ?? []).map((p) => ({ sym: p.sym, demo: p.demo, what: p.kind === "ibs" ? "매도 지정가" : "손절" })),
+      ...(state.coin?.positions ?? []).flatMap((p) => [{ sym: p.sym, demo: p.demo, what: "손절" }, { sym: `${p.sym} 불타기분`, id: p.sym, demo: p.added?.demo, what: "손절" }]),
+    ].filter((g) => g.demo?.acct === "live" && exchange.has(instId(g.id ?? g.sym)));
+    if (t.failed) lines.push(`🛡 보호 주문 조회 실패: ${t.lines[0]}`);
+    else if (guarded.length) {
+      let ok = 0, unread = 0;
+      for (const g of guarded) {
+        try {
+          if (g.demo.guarded && (await t.pendingOf(g.id ?? g.sym, g.demo)).length) ok++;
+          else lines.push(`⚠️ ${g.sym} ${g.what} 주문 없음`);
+        } catch (error) {
+          if (!unread++) lines.push(`🛡 보호 주문 조회 실패: ${error.message}`);
+        }
+      }
+      if (ok === guarded.length) lines.push(`🛡 보호 주문 ${ok}개 정상`);
+    }
+    const view = guard && breakerView(config, { breaker: guard.state });
+    if (view) lines.push(`📉 고점 ${view.peak.toFixed(2)} USDT 대비 −${(view.drawdown * 100).toFixed(1)}% (차단 한도 −${view.limit * 100}%)${view.tripped ? " · 🧯 차단 중: 새 진입 멈춤, 다시 시작은 /재개" : ""}`);
     if (!config.enabled && ledger.size) lines.push("⚠️ 스크리너가 꺼져 있어 신호 청산(IBS 5일 정리 등)을 하지 않습니다. 거래소에 걸린 손절·익절만 작동합니다.");
-    if (!force) await saveState({ ...(await loadState()), briefed: slot });
+    if (!force || guard) await saveState(withGuard({ ...(await loadState()), ...(force ? {} : { briefed: slot }) }, guard));
+    await tellGuard(guard);
     await broadcast(`ChartDesk 실계좌 현황 · ${force ? "지금" : slot.slice(5).replace("-", "/")}${config.liveTrading ? "" : " (자동매매 꺼짐)"}`, lines.join("\n"));
   }
+
+  /** 월요일 8시 브리핑 뒤에 따로 보내는 실거래 대 백테스트 주간 보고(screener-weekly.mjs). */
+  const weekly = createWeekly({ settings, loadState, saveState, broadcast, get: (key, path) => okx(liveCreds(key), "GET", path) });
 
   /** 실계좌 자동매매를 멈출 때 closeAll이면 실계좌로 연 우리 포지션을 시장가로 정리하고 대기 지정가를 지운다. */
   const stopLive = ({ closeAll = false } = {}) => serial(async () => {
@@ -887,6 +1044,19 @@ export function createScreener({ settings, loadState, saveState, broadcast, noti
     return t.lines;
   });
 
+  /** 낙폭 차단기 다시 시작: 고점을 지금 자산으로 다시 잡고 차단을 푼다. 자산을 못 읽으면 던진다(그대로 둔다). */
+  const resetBreaker = () => serial(async () => {
+    const config = await settings(), creds = liveCreds(config.okxTrade);
+    if (!creds) throw new Error("실계좌 거래 키가 연결돼 있지 않습니다");
+    const { equity } = await demoAccount(creds);
+    if (!(equity > 0)) throw new Error("실계좌 자산을 읽지 못했습니다");
+    const state = await loadState(), was = Boolean(state.breaker?.tripped);
+    const breaker = { peak: equity, equity, warned: false, tripped: false, trippedAt: null };
+    await saveState({ ...state, breaker });
+    await Promise.resolve(broadcast("ChartDesk 낙폭 차단기", `▶ 낙폭 차단기 다시 시작${was ? " · 실계좌 새 진입을 다시 허용합니다" : ""}\n고점을 지금 자산 ${equity.toFixed(2)} USDT로 다시 잡았습니다 (한도 −${breakerLimit(config) * 100}%).`)).catch(() => {});
+    return { was, breaker: breakerView(config, { breaker }) };
+  });
+
   let lastStockCheck = 0;
   // 1분마다 도는 확인이 오래 끊겼으면(PC 절전·종료 등) 한 번 알린다. 텔레그램이 조용한 이유를 구분할 수 있게.
   let lastTick = 0;
@@ -903,6 +1073,7 @@ export function createScreener({ settings, loadState, saveState, broadcast, noti
         if (config.okxTrade) {
           await serial(fills);
           await serial(brief).catch((error) => console.error("현황 브리핑:", error?.message ?? error));
+          await serial(() => weekly()).catch((error) => console.error("주간 보고:", error?.message ?? error));
         }
         return;
       }
@@ -910,6 +1081,7 @@ export function createScreener({ settings, loadState, saveState, broadcast, noti
       await serial(watch);
       await serial(fills);
       await serial(brief).catch((error) => console.error("현황 브리핑:", error?.message ?? error));
+      await serial(() => weekly()).catch((error) => console.error("주간 보고:", error?.message ?? error));
       // 야후는 5분에 한 번만 묻는다.
       if (Date.now() - lastStockCheck >= 5 * 60_000) {
         lastStockCheck = Date.now();
@@ -935,5 +1107,6 @@ export function createScreener({ settings, loadState, saveState, broadcast, noti
     setInterval(tick, 60_000).unref?.();
   }
 
-  return { run, tick, start, announce, stopLive, fills, brief };
+  // 밖에서 부르는 브리핑(/현황)·주간 보고도 장부를 쓰므로(낙폭 차단기·보낸 칸) 같은 줄에 세운다.
+  return { run, tick, start, announce, stopLive, fills, brief: (now, options) => serial(() => brief(now, options)), weekly: (now, options) => serial(() => weekly(now, options)), resetBreaker };
 }

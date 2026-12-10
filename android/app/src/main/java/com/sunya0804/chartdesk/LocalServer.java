@@ -60,6 +60,7 @@ final class LocalServer {
     private final AssetManager assets;
     private final SharedPreferences keys;
     private final SharedPreferences notifyPrefs;
+    private final SharedPreferences okxPrefs;
     private final String token;
     private final ExecutorService pool = Executors.newCachedThreadPool();
     private ServerSocket socket;
@@ -69,6 +70,7 @@ final class LocalServer {
         this.assets = context.getAssets();
         this.keys = context.getSharedPreferences("ai-keys", Context.MODE_PRIVATE);
         this.notifyPrefs = context.getSharedPreferences("notify", Context.MODE_PRIVATE);
+        this.okxPrefs = context.getSharedPreferences("okx-read", Context.MODE_PRIVATE);
         this.token = token;
     }
 
@@ -243,6 +245,10 @@ final class LocalServer {
         }
         if (request.path.startsWith("/api/notify/")) {
             notify(request, out);
+            return;
+        }
+        if (request.path.equals("/api/screener/account")) {
+            account(request, out);
             return;
         }
         throw new Failure(404, "없는 주소입니다");
@@ -734,6 +740,66 @@ final class LocalServer {
             return;
         }
 
+        throw new Failure(404, "없는 주소입니다");
+    }
+
+    // ---------- OKX 실계좌 읽기 전용 현황 ----------
+    // 데스크톱 server.mjs의 /api/screener/account와 같은 요청·응답. 권한이 정확히 read_only인 키만 앱 저장소(okx-read)에 두고,
+    // 키·시크릿·암호는 화면으로 돌려보내지 않는다. OKX는 OkxRead의 세 주소(GET)로만 부른다.
+
+    // 머리말에 넣을 값이라 줄바꿈 같은 글자가 섞이면 요청을 만들다 앱이 죽는다. 보이는 ASCII만 받는다.
+    private static final Pattern OKX_FIELD = Pattern.compile("^[\\x20-\\x7e]{1,200}$");
+    private String accountCacheKey;
+    private long accountCacheAt;
+    private JSONObject accountCache;
+
+    /** 연결 상태. 성공한 답은 1분 동안 다시 묻지 않는다. 실패는 { connected: true, error }로 돌려준다. */
+    private JSONObject accountStatus(String key, String secret, String passphrase) throws JSONException {
+        long now = System.currentTimeMillis();
+        if (accountCache != null && key.equals(accountCacheKey) && now - accountCacheAt < 60_000L) return accountCache;
+        try {
+            JSONObject status = OkxRead.status(key, secret, passphrase);
+            accountCacheKey = key;
+            accountCacheAt = now;
+            accountCache = status;
+            return status;
+        } catch (IOException | JSONException error) {
+            return new JSONObject().put("connected", true).put("error", String.valueOf(error.getMessage()));
+        }
+    }
+
+    // 한 번에 하나씩 처리한다. 화면이 겹쳐 불러도 OKX는 한 번만 부르고, 저장과 지우기가 엇갈리지 않는다.
+    private synchronized void account(Request request, OutputStream out) throws IOException, JSONException, Failure {
+        if (request.method.equals("GET")) {
+            String key = okxPrefs.getString("key", "");
+            sendJson(out, 200, key.isEmpty() ? new JSONObject().put("connected", false)
+                : accountStatus(key, okxPrefs.getString("secret", ""), okxPrefs.getString("passphrase", "")));
+            return;
+        }
+        if (request.method.equals("POST")) {
+            JSONObject body = request.json();
+            String[] creds = new String[3];
+            String[] names = { "key", "secret", "passphrase" };
+            for (int i = 0; i < names.length; i++) {
+                creds[i] = body.opt(names[i]) instanceof String ? body.getString(names[i]).trim() : "";
+                if (!OKX_FIELD.matcher(creds[i]).matches()) throw new Failure(400, "API 키, 시크릿, 암호를 모두 넣으세요");
+            }
+            try {
+                OkxRead.keyInfo(OkxRead.get(creds[0], creds[1], creds[2], OkxRead.CONFIG));
+            } catch (IOException error) {
+                throw new Failure(400, "OKX 키 확인 실패: " + error.getMessage());
+            }
+            okxPrefs.edit().putString("key", creds[0]).putString("secret", creds[1]).putString("passphrase", creds[2]).commit();
+            accountCache = null;
+            sendJson(out, 200, accountStatus(creds[0], creds[1], creds[2]));
+            return;
+        }
+        if (request.method.equals("DELETE")) {
+            okxPrefs.edit().clear().commit();
+            accountCache = null;
+            sendJson(out, 200, new JSONObject().put("connected", false));
+            return;
+        }
         throw new Failure(404, "없는 주소입니다");
     }
 

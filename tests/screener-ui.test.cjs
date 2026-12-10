@@ -24,7 +24,7 @@ const keyForm = card => find(card, n => n.className === 'sync-row screener-keys'
 const input = (box, label) => find(box, node => node['aria-label'] === label);
 const toggle = (box, label) => find(box, node => node.tag === 'label' && node.children[0].textContent === label).children[1];
 
-function setup({ platform, native, missing, connected = false, tradeConnected = false, liveTrading = false, readAccount = { connected: false }, confirm = () => true } = {}) {
+function setup({ platform, native, missing, missingAccount, connected = false, tradeConnected = false, liveTrading = false, readAccount = { connected: false }, confirm = () => true } = {}) {
 	const calls = [];
 	const state = {
 		livePositions: 0, lastRun: null,
@@ -46,13 +46,19 @@ function setup({ platform, native, missing, connected = false, tradeConnected = 
 		history: Array.from({ length: 52 }, (_, i) => ({ sym: `종목${ i }`, kind: 'ibs', exitDay: '2026-12-02', entry: 100, exit: i % 2 ? 105 : 98, ret: i % 2 ? 0.05 : -0.02, why: '청산' })),
 		lastReport: '저장된 주식 보고서',
 	};
-	const app = { readAccount, calls, state, errors: {}, result: { stocks: { fresh: false, preview: '주식\n미리보기' }, coins: { fresh: false, preview: '코인\n미리보기' } } };
+	const app = { readAccount, calls, previews: [], state, errors: {}, result: { stocks: { fresh: false, preview: '주식\n미리보기' }, coins: { fresh: false, preview: '코인\n미리보기' } } };
 	const ctx = vm.createContext({ el, confirm, window: { chartdeskApp: platform && { platform }, ChartDeskNative: native },
 		fetch: async (url, options) => {
 			const route = url.replace('/api/screener/', '');
 			const body = options.body && JSON.parse(options.body);
+			// 금액 미리보기는 화면을 그릴 때마다 따라붙는 읽기 요청이라 따로 모은다. 기본은 옛 서버처럼 404.
+			if (route.startsWith('live/preview')) {
+				app.previews.push(route);
+				return app.preview ? { status: 200, ok: true, json: async () => app.preview }
+					: { status: 404, ok: false, json: async () => { throw new Error('HTML 응답'); } };
+			}
 			calls.push({ route, options, body });
-			if (missing && route === 'status') return { status: 404, ok: false, json: async () => { throw new Error('HTML 응답'); } };
+			if ((missing && route === 'status') || (missingAccount && route === 'account')) return { status: 404, ok: false, json: async () => { throw new Error('HTML 응답'); } };
 			if (app.errors[route]) return { status: 400, ok: false, json: async () => ({ error: app.errors[route] }) };
 			let result = state;
 			switch (route) {
@@ -77,6 +83,10 @@ function setup({ platform, native, missing, connected = false, tradeConnected = 
 					break;
 				case 'run':
 					result = app.result;
+					break;
+				case 'breaker/reset':
+					state.breaker.tripped = false;
+					result = { ok: true };
 					break;
 				default: throw new Error(`없는 경로 ${ route }`);
 			}
@@ -252,13 +262,46 @@ test('자동매매를 멈춰도 남은 실계좌 포지션 수와 정리 버튼�
 	assert.equal(row.hidden, true);
 });
 
-test('안드로이드에서는 요청 없이 숨기고 status 404에서도 섹션을 숨긴다', async () => {
-	for (const options of [{ platform: 'android' }, { native: {} }, { missing: true }]) {
-		const { box, calls } = setup(options);
+test('status가 없으면 읽기 키를 연결하고 계좌 API도 없으면 PC 안내만 보인다', async () => {
+	for (const options of [{ platform: 'android' }, { native: {} }, { missingAccount: true }]) {
+		const { box, calls } = setup({ ...options, missing: true });
 		await tick();
-		assert.equal(box.hidden, true);
-		assert.deepEqual(calls.map(c => c.route), options.missing ? ['status'] : []);
+		assert.equal(box.hidden, false);
+		assert.deepEqual(calls.map(c => c.route), ['status', 'account']);
+		if (options.missingAccount) {
+			assert.equal(box.children.length, 1);
+			named(box, '신호·자동매매는 스크리너를 지원하는 PC에서 사용할 수 있습니다.');
+		}
+		else {
+			assert.equal(keyForm(box).hidden, false);
+			assert.ok(readFields(box).every(n => n.type === 'password' && n.autocomplete === 'off'));
+			named(box, '연결');
+		}
 	}
+});
+
+test('status 404에서 실계좌 자산과 포지션을 표시하고 스크리너 설정은 빼 둔다', async () => {
+	const positions = [
+		{ instId: 'BTC-USDT-SWAP', posSide: 'short', pos: '2', avgPx: '100', markPx: '90', upl: '20', lever: '3' },
+		{ instId: 'ETH-USDT-SWAP', pos: '-1', avgPx: '50', upl: '-2', lever: '2' },
+	];
+	const app = setup({ missing: true, readAccount: { connected: true, equity: 1000, available: 800, positions } });
+	await tick();
+	const card = okxCard(app.box, '실계좌 현황 (읽기 전용)');
+	named(card, '자산 1,000 USDT · 주문 가능 800 USDT');
+	for (const [prefix, css, pnl, leverage] of [
+		['BTC-USDT-SWAP · 숏 · 평단 100 → 현재가 90 · ', 'up', '손익 20 USDT', ' · 3배'],
+		['ETH-USDT-SWAP · 숏 · 평단 50 · ', 'down', '손익 -2 USDT', ' · 2배'],
+	]) {
+		const row = named(card, prefix);
+		assert.equal(named(row, pnl).className, css);
+		assert.equal(row.children.at(-1), leverage);
+	}
+	assert.equal(all(app.box, n => n.textContent === '스크리너 켜기').length, 0);
+	app.readAccount = { ...balance, positions: [] };
+	await named(card, '새로고침').emit('click');
+	named(card, '보유 포지션 없음');
+	assert.equal(named(card, '연결 끊기').hidden, false);
 });
 
 const readFields = box => ['API 키', '시크릿', '암호 (Passphrase)'].map(label => input(box, `실계좌 ${ label }`));
@@ -437,4 +480,45 @@ test('실계좌 멈춤과 포지션 정리는 선택한 주문 결과를 줄마�
 		assert.equal(toggle(card, '실계좌 자동매매').checked, false);
 		assert.equal(row.hidden, true);
 	}
+});
+
+test('실계좌를 켤 때 금액 미리보기를 확인 창과 노출 배수 아래에 보여 준다', async () => {
+	const prompts = [];
+	const app = setup({ tradeConnected: true, confirm: prompt => { prompts.push(prompt); return false; } });
+	app.preview = { equity: 1000, exposure: 'full', preset: 'balanced', stock: { perEntry: 100, lever: 3, slots: 8 }, coin: null, tooSmall: [{ sym: 'BTC', minUsdt: 500 }] };
+	await tick();
+	const live = toggle(app.box, '실계좌 자동매매');
+	live.checked = true;
+	await live.emit('change');
+	assert.equal(app.previews.at(-1), 'live/preview?exposure=full&preset=balanced');
+	assert.match(prompts[0], /자산 약 1,?000(\.00)? USDT · 주식 1회 약 100(\.00)? USDT\(최대 8칸\) · 최소 수량 때문에 못 사는 종목: BTC\n켤까요\?$/);
+	assert.ok(!/코인 1회/.test(prompts[0]));
+	const hint = find(app.box, n => n.textContent === prompts[0].split('\n').at(-2));
+	assert.equal(hint.hidden, false);
+});
+
+test('낙폭 차단 경고와 신호 처리 내역을 표시하고, 필드가 없으면 숨긴다', async () => {
+	const old = setup();
+	await tick();
+	assert.equal(named(old.box, '낙폭 한도에 닿아 새 진입을 멈췄습니다').textContent.length > 0, true);
+	assert.equal(find(old.box, n => n.role === 'alert').hidden, true);
+	assert.throws(() => named(old.box, '신호 처리 내역'));
+
+	const app = setup({ confirm: () => true });
+	app.state.breaker = { limit: 0.25, peak: 1000, equity: 700, drawdown: 0.3, warned: true, tripped: true, trippedAt: 1 };
+	app.state.journal = [{ time: Date.parse('2026-12-10T01:00:00Z'), market: 'coin', sym: 'BTC', strategy: 'ibs', action: 'entry', result: 'skipped', reason: '자리 없음', acct: 'live' }];
+	await tick();
+	named(app.box, '고점 대비 −30% (한도 −25%)');
+	const alert = find(app.box, n => n.role === 'alert');
+	assert.equal(alert.hidden, false);
+	const row = find(app.box, n => n.tag === 'li' && /BTC/.test(n.textContent));
+	assert.match(row.textContent, /BTC · IBS 눌림 · 진입 · 건너뜀 · 자리 없음 · 실계좌$/);
+	await named(alert, '다시 시작').emit('click');
+	assert.equal(app.calls.some(c => c.route === 'breaker/reset' && c.options.method === 'POST'), true);
+	assert.equal(alert.hidden, true);
+
+	const empty = setup();
+	empty.state.journal = [];
+	await tick();
+	named(empty.box, '아직 기록 없음');
 });

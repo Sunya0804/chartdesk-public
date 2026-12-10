@@ -11,7 +11,7 @@
 	<header class="topbar">
 		<div class="brand"><span class="brand-mark"></span>ChartDesk</div>
 		<div class="tabs" id="tabs"></div>
-		<button class="icon-btn" id="tab-add" title="새 탭"></button>
+		<button class="icon-btn" id="tab-add" title="새 탭" aria-label="새 탭"></button>
 		<button class="search-btn" id="search-btn" title="종목 검색: 차트 화면에서 글자를 치거나 / 를 눌러도 열립니다"><span>종목 검색</span><kbd>/</kbd></button>
 		<div class="spacer"></div>
 		<div class="topbar-actions">
@@ -19,16 +19,16 @@
 			<button class="ai-btn" id="signals-btn" aria-haspopup="dialog">신호·자동매매</button>
 			<button class="ai-btn" id="ai-btn" title="AI 분석: 지금 차트에 대해 Claude, GPT, Gemini와 대화합니다">✦ AI 분석</button>
 			<button class="ai-btn" id="settings-btn" title="설정" aria-label="설정" aria-haspopup="dialog">설정</button>
-			<div class="seg" id="layout-seg" title="차트 배치">
-				<button data-layout="1">1</button>
-				<button data-layout="2">2</button>
-				<button data-layout="4">4</button>
+			<div class="seg" id="layout-seg" role="group" aria-label="차트 배치" title="차트 배치">
+				<button data-layout="1" aria-label="차트 1개" title="차트 1개">1</button>
+				<button data-layout="2" aria-label="차트 2개 나란히" title="차트 2개 나란히">2</button>
+				<button data-layout="4" aria-label="차트 4개" title="차트 4개">4</button>
 			</div>
-			<button class="icon-btn" id="opt-sync" title="십자선 동기화"></button>
-			<button class="icon-btn" id="opt-link" title="심볼 연동: 한 차트의 종목을 바꾸면 함께 바뀝니다"></button>
+			<button class="icon-btn" id="opt-sync" title="십자선 동기화" aria-label="십자선 동기화"></button>
+			<button class="icon-btn" id="opt-link" title="심볼 연동: 한 차트의 종목을 바꾸면 함께 바뀝니다" aria-label="심볼 연동"></button>
 			<span class="divider"></span>
-			<button class="icon-btn" id="shot-btn" title="차트 이미지 저장"></button>
-			<button class="icon-btn" id="theme-btn" title="테마 전환"></button>
+			<button class="icon-btn" id="shot-btn" title="차트 이미지 저장" aria-label="차트 이미지 저장"></button>
+			<button class="icon-btn" id="theme-btn" title="테마 전환" aria-label="테마 전환"></button>
 			<span class="conn" id="conn">연결 중</span>
 		</div>
 	</header>
@@ -55,11 +55,11 @@
 				<div class="perf-body" id="perf"></div>
 			</div>
 			<div class="panel grow news-panel" data-panel="news">
-				<h2><button class="panel-toggle" aria-expanded="true" aria-controls="news"><span class="panel-chevron" aria-hidden="true">▾</span>관련 뉴스</button> <button class="icon-btn" id="news-refresh" title="뉴스 새로 받기"></button></h2>
+				<h2><button class="panel-toggle" aria-expanded="true" aria-controls="news"><span class="panel-chevron" aria-hidden="true">▾</span>관련 뉴스</button> <button class="icon-btn" id="news-refresh" title="뉴스 새로 받기" aria-label="뉴스 새로 받기"></button></h2>
 				<ul class="list" id="news"></ul>
 			</div>
 			<div class="panel grow" data-panel="watchlist">
-				<h2><button class="panel-toggle" aria-expanded="true" aria-controls="watchlist"><span class="panel-chevron" aria-hidden="true">▾</span>관심종목</button> <button class="icon-btn" id="wl-add" title="종목 추가"></button></h2>
+				<h2><button class="panel-toggle" aria-expanded="true" aria-controls="watchlist"><span class="panel-chevron" aria-hidden="true">▾</span>관심종목</button> <button class="icon-btn" id="wl-add" title="종목 추가" aria-label="종목 추가"></button></h2>
 				<ul class="list" id="watchlist"></ul>
 			</div>
 			<div class="panel grow" data-panel="alerts" id="alerts-panel">
