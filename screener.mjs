@@ -1095,7 +1095,7 @@ export function createScreener({ settings, loadState, saveState, broadcast, noti
         snaps[acct] ??= exchangeOf(d.creds[acct]);
         if ((await snaps[acct]).size.get(instId(sym)) || (await t.pendingOf(sym, demo)).length) return false;
         // 지정가 진입이 아직 체결 전이면 닫힌 게 아니다(예전 장부가 바이낸스 봉만 보고 보유로 옮긴 경우).
-        return !demo.ordId || !["live", "partially_filled"].includes(await orderOf(d.creds[acct], { sym, demo }).then((order) => order?.state, () => null));
+        return !demo.ordId || !["live", "partially_filled"].includes(await orderOf(d.creds[acct], { sym, demo }).then((order) => order?.state, () => "live")); // 못 읽으면 체결 전으로 보고 그대로 둔다
       };
       for (const [list, coin] of [[state.positions ?? [], false], [state.coin?.positions ?? [], true]]) {
         for (const p of [...list]) {

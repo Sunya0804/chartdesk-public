@@ -72,6 +72,8 @@ test('키 파일: 없으면 빈 키, 깨졌으면 백업에서 읽고 한 번 �
 	assert.equal(JSON.parse(await readFile(`${env.keyFile}.bak`, 'utf8')).openai, 'sk-1');
 	assert.deepEqual((await env.onDisk()).notify, NOTIFY);
 
+	await writeFile(env.keyFile, 'null'); // 객체가 아닌 내용도 깨진 파일로 보고 백업에서 읽는다
+	assert.equal((await readKeys()).openai, 'sk-1'); // 백업은 멀쩡한 직전 것(sk-1)
 	await writeFile(env.keyFile, 'not json');
 	await rm(`${env.keyFile}.bak`);
 	await assert.rejects(readKeys(), /키 파일이 깨졌고/);

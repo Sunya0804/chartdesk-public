@@ -518,7 +518,7 @@ async function readKeyTree() {
   for (let attempt = 0; attempt < 3; attempt += 1) {
     if (attempt) await pause(200);
     try {
-      const keys = JSON.parse(await readFile(keyFile, "utf8"));
+      const keys = JSON.parse(await readFile(keyFile, "utf8")); if (!keys || typeof keys !== "object") throw new SyntaxError("키 파일 내용이 객체가 아닙니다"); // null을 빈 키로 읽어 덮어쓰지 않는다
       bakAlarm = false;
       return { keys, fromBak: false };
     } catch (failure) {
