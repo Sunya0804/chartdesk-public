@@ -175,3 +175,36 @@ test('가격 오버레이로 등록하고 4시간봉 이외 주기에만 기준 
 		assert.deepEqual(labels, interval === '4h' ? [] : ['백테스트는 4시간봉 기준']);
 	}
 });
+
+test('ICT 숏은 진입·청산 모두 고가에 표시하고 거래 구간은 실제 체결가를 잇는다', () => {
+	const bars = [...ictBars(-1), bar(216, 110, { low: 108 })];
+	const { marks, draw } = calc(bars);
+	const [entry, exit] = marks.filter(m => m.key === 'ictShort' && m.kind !== 'confluence');
+	assert.deepEqual([entry.anchor, exit.anchor], [bars[215].high, bars[216].high]);
+	assert.deepEqual([entry.label, exit.label], ['숏 ICT', '매도']);
+	const t = draw.trades.find(t => t.strategy === entry.strategy);
+	assert.deepEqual([t.from, t.to, t.dir, t.entry, t.endPrice, t.open], [215, 216, -1, entry.price, exit.price, false]);
+});
+
+test('좁은 봉에서도 ICT 대기·보유 라벨에 해당 주문 가격을 그린다', () => {
+	for (const dir of [1, -1]) {
+		const bars = ictBars(dir);
+		function labels(bars) {
+			const texts = [];
+			const canvas = new Proxy({ measureText: text => ({ width: text.length * 7 }), fillText: text => texts.push(text) },
+				{ get: (obj, key) => obj[key] ?? (() => {}) });
+			def.draw(canvas, { width: 330, height: 500, barX: i => 320 + (i - bars.length + 1) * 8,
+				priceY: p => 300 - (p - 120) * 10, formatPrice: p => p.toFixed(2) }, calc(bars).draw);
+			return texts;
+		}
+		const pending = labels(bars.slice(0, -1));
+		assert.ok(pending.includes(dir > 0 ? '롱 지정가 118.13' : '숏 지정가 121.87'));
+		assert.ok(pending.includes(dir > 0 ? '손절 114.00' : '손절 126.00'));
+		const filled = labels(bars);
+		assert.ok(filled.includes(dir > 0 ? '롱 ICT 118.13' : '숏 ICT 121.87'));
+		assert.ok(filled.includes(dir > 0 ? '손절 114.00' : '손절 126.00'));
+		if (dir < 0) assert.ok(filled.includes('목표 109.48'));
+		assert.ok(!filled.some(t => t.includes('지정가')));
+		assert.ok(!labels(ictBars(dir, { delay: 13 })).some(t => t.includes('지정가')));
+	}
+});

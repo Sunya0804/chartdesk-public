@@ -1,6 +1,7 @@
 // 주식선물 스크리너. 백테스트에서 고른 두 전략(IBS 눌림, 50일선 추세)을 OKX에 상장된 미국 주식 무기한 선물 24종에 매일 적용한다.
 // 신호는 백테스트와 같은 미국 정규장 일봉(야후)으로 계산하고, 현재가 확인과 모의 주문은 OKX로 한다.
-// 실제 돈으로 주문하는 경로는 없다. OKX 계정 요청에는 항상 모의투자 머리말(x-simulated-trading: 1)을 붙인다.
+// 주문은 OKX로 한다. 모의 키 요청에는 항상 모의투자 머리말(x-simulated-trading: 1)을 붙인다. 실계좌 주문은 사용자가 켠
+// '읽기+거래' 키(출금 권한 있으면 거절)로만, 원 전략 비중(노출 배수 설정으로 줄일 수 있음)과 안전장치(LIVE_LIMITS) 안에서 한다. 이체·출금 주소는 부르지 않는다.
 // 안드로이드 앱(android/.../Screener.java)이 같은 규칙을 Java로 옮겨 쓴다. 규칙을 바꾸면 둘 다 고친다.
 import { createHmac } from "node:crypto";
 import { fmtPrice, signalChartSvg } from "./signal-chart.mjs";
@@ -14,7 +15,8 @@ export const SECTORS = {
 export const STRATEGIES = {
   // typical: 2020-06~ 백테스트 보유 기간(chartdesk-quant/claude/bt/holding-stocks.cjs).
   // limitAtr: 사자마자 걸어 둘 매도 지정가 = 신호일 고가 + limitAtr×ATR. 고가 그대로(+0)는 건당 +0.59→+0.30%로 나빴고 +1 ATR은 +0.51%(univ-stock/out.txt).
-  ibs: { name: "IBS 눌림", sectors: ["반도체", "빅테크"], maxHold: 5, limitAtr: 1, typical: "보통 3거래일 · 길어야 5거래일" },
+  // maxLever: 손절이 없어 거래소 레버리지를 2배까지만 쓴다. 4배면 약 −24%에서 청산되는데 2020-06~ 2,657건 중 1건(MU 2026-10)이 거기까지 빠졌다. 비중은 같아 수익은 그대로.
+  ibs: { name: "IBS 눌림", sectors: ["반도체", "빅테크"], maxHold: 5, limitAtr: 1, maxLever: 2, typical: "보통 3거래일 · 길어야 5거래일" },
   // 고정 익절(+2~+10 ATR, +10~+50%)은 모두 50일선 청산보다 나빠 걸지 않는다.
   trend: { name: "50일선 추세", sectors: ["반도체", "고변동성장"], maxHold: 300, typical: "보통 4거래일(대부분 금방 손절) · 4번 중 1번은 15거래일 넘게, 10번 중 1번은 50거래일 넘게" },
 };
@@ -159,7 +161,7 @@ export function formatReport({ session, result, preset, prices = {}, demo = null
   }
   tail.push(preset.coin ? `🪑 주식 자리 ${result.keep.length + result.entries.length}/${preset.max} (코인은 따로)` : `🪑 주식 보유 ${result.keep.length + result.entries.length} · 전체 자리 ${result.keep.length + result.entries.length + taken}/${preset.max} (코인 포함)`);
   // 2026년 OKX 호가 재생: 종가 대비 평균 +0.11% 비싸게 체결, 1만 USDT 주문은 27번 중 7번만 전량 체결. 모의 자동 주문 방식이다.
-  if (demo) tail.push(...(result.entries.length ? ["🤖 모의 주문: OKX 최우선 매도호가 +0.05% 이내 지정가(IOC), 남으면 5분 뒤 한 번 더"] : []), ...demo.lines, demo.equity === undefined ? "" : `모의 계좌 자산 ${demo.equity.toFixed(2)} USDT`);
+  if (demo) tail.push("🤖 자동 주문 (OKX 시장가 · 추세는 손절, IBS는 매도 지정가를 같이 걸어 둠)", ...demo.lines);
   blocks.push(tail.filter(Boolean).join("\n"));
   return blocks.join("\n\n");
 }
@@ -221,7 +223,8 @@ async function okx(credentials, method, path, body) {
       "OK-ACCESS-SIGN": okxSign(credentials.secret, timestamp, method, path, text),
       "OK-ACCESS-TIMESTAMP": timestamp,
       "OK-ACCESS-PASSPHRASE": credentials.passphrase,
-      "x-simulated-trading": "1", // 모의투자 전용. 지우면 실계좌로 주문이 나가므로 절대 바꾸지 않는다.
+      // 모의 키는 항상 모의투자로 보낸다. 머리말을 빼는 건 liveCreds()가 만든 실계좌 거래 키(live: true)뿐이다.
+      ...(credentials.live === true ? {} : { "x-simulated-trading": "1" }),
     },
     body: text || undefined,
     signal: AbortSignal.timeout(10_000),
@@ -266,6 +269,45 @@ export async function checkReadKey(credentials) {
   return { perm: config.perm, ipBound: Boolean(config.ip), uidTail: String(config.uid ?? "").slice(-4) };
 }
 
+// ---------- OKX 실계좌 거래 ----------
+// 실계좌 안전장치(자산 대비 비율). 원 전략 비중보다 넉넉해서 평소엔 걸리지 않고, 수량 계산 버그나 연속 손실만 막는다.
+// maxEntry: 진입 한 번의 명목 금액 상한(전략 최대는 코인 30%). dailyLoss: 한국 시간 그날 확정 손실이 이만큼이면 새 진입을 멈춘다(청산은 계속).
+export const LIVE_LIMITS = { maxEntry: 0.35, dailyLoss: 0.1 };
+// 노출 배수: 자리가 다 찼을 때 명목 노출이 자산의 몇 배인지. 'full'은 운용 방식 그대로(추천 3.2배), 숫자면 진입 비중을 같은 비율로 줄인다.
+// 백테스트(chartdesk-quant/claude/bt/lev.cjs, 2020-06~2026-12, 추천 40/60): 1배 연 19.1%/MDD 12, 2배 38.5%/22, 3.2배 61.7%/33.
+export const EXPOSURES = [
+  { value: "full", name: "원 전략 그대로", note: "추천은 3.2배 · 백테스트 연 62% · 최대 낙폭 −33%" },
+  { value: 2, name: "2배", note: "추천 기준 백테스트 연 39% · 최대 낙폭 −22%" },
+  { value: 1, name: "1배 (레버리지 없음)", note: "추천 기준 백테스트 연 19% · 최대 낙폭 −12%" },
+];
+const exposureOf = (p) => p.size * p.max + (p.coin ? p.coin.size * p.coin.max : 0);
+/** 설정의 운용 방식에 노출 배수를 적용한 비중. */
+export function presetOf(config) {
+  const base = PRESETS[config.preset] ?? PRESETS.balanced;
+  const scale = typeof config.exposure === "number" ? Math.min(1, config.exposure / exposureOf(base)) : 1;
+  if (scale === 1) return base;
+  return { ...base, size: base.size * scale, ...(base.coin ? { coin: { ...base.coin, size: base.coin.size * scale } } : {}) };
+}
+const pickKey = (c) => ({ key: c.key, secret: c.secret, passphrase: c.passphrase });
+export const liveCreds = (c) => (c?.key ? { ...pickKey(c), live: true } : null);
+export const demoCreds = (c) => (c?.key ? { ...pickKey(c), live: false } : null);
+
+/** 실계좌 거래 키 확인. 거래 권한이 있어야 하고, 출금 권한이 있으면 거절한다. */
+export async function checkTradeKey(credentials) {
+  const [config] = await okx(liveCreds(credentials), "GET", "/api/v5/account/config");
+  const perm = String(config?.perm ?? "");
+  if (perm.includes("withdraw")) throw new Error("이 키에 출금 권한이 있습니다. OKX에서 '읽기'와 '거래'만 체크한 키를 새로 만들어 넣으세요");
+  if (!perm.includes("trade")) throw new Error(`이 키의 권한이 '${perm || "알 수 없음"}'입니다. '거래' 권한이 있어야 주문할 수 있습니다`);
+  return { perm, ipBound: Boolean(config.ip), uidTail: String(config.uid ?? "").slice(-4) };
+}
+
+/** 한국 시간 오늘 0시 뒤에 닫힌 포지션의 확정 손익 합(USDT, OKX realizedPnl = 손익+수수료+펀딩). */
+export async function realizedToday(credentials, now = Date.now()) {
+  const day = 86_400_000, kst = 9 * 3_600_000, midnight = Math.floor((now + kst) / day) * day - kst;
+  const list = await okx(credentials, "GET", `/api/v5/account/positions-history?instType=SWAP&before=${midnight}&limit=100`);
+  return list.filter((p) => Number(p.uTime) >= midnight).reduce((sum, p) => sum + Number(p.realizedPnl ?? 0), 0);
+}
+
 let accountCache = { key: null, at: 0, value: null };
 /** 실계좌 USDT 자산·주문 가능 금액과 열린 포지션. 1분 동안은 다시 묻지 않는다. */
 export async function readAccount(credentials, now = Date.now()) {
@@ -294,36 +336,41 @@ export async function readAccountStatus(credentials) {
 const decimals = (step) => (String(step).split(".")[1] ?? "").length;
 const toStep = (value, step, round = Math.round) => (round(value / Number(step) + 1e-9) * Number(step)).toFixed(decimals(step));
 
+const specs = new Map();
 async function instrument(sym) {
+  if (specs.has(sym)) return specs.get(sym);
   const upstream = await fetch(`${OKX}/api/v5/public/instruments?instType=SWAP&instId=${instId(sym)}`, { signal: AbortSignal.timeout(10_000) });
   const spec = (await upstream.json()).data?.[0];
   if (!spec) throw new Error("OKX에 없는 종목입니다");
+  specs.set(sym, spec);
   return spec;
 }
 
 /**
- * 모의 계좌 주문 도우미. 격리 마진, 레버리지는 최대 노출만큼(기본 2배, 공격 4배)이라 포지션마다 증거금이 자산의 1/max 안팎이 된다.
+ * 주문 도우미(모의·실계좌 공용, credentials.live로 갈린다). 격리 마진, 레버리지는 최대 노출만큼(최소 2배)이라 포지션마다 증거금이 자산의 1/max 안팎이 된다.
+ * lever: 거래소 레버리지(격리). 전체 노출 배수를 올림해서 모든 자리가 차도 증거금 합이 자산을 넘지 않게 한다.
+ * limits(실계좌만): 진입 금액을 자산×maxEntry 안으로 줄이고, 그날 손실이 자산×dailyLoss면 새 진입을 막는다.
  * open(): 진입(시장가 또는 지정가, 손절·익절을 같이 건다). close(): 우리가 연 수량만 줄이기 주문으로 정리하고 우리가 건 예약 주문을 지운다.
  */
-async function demoTrader(credentials, preset) {
-  const account = await demoAccount(credentials), lines = [];
+async function demoTrader(credentials, preset, { lever = 1, limits = null } = {}) {
+  const account = await demoAccount(credentials), lines = [], name = credentials.live ? "실계좌" : "모의";
   const hedge = account.posMode === "long_short_mode";
   const sideOf = (dir) => (hedge ? { posSide: dir > 0 ? "long" : "short" } : {});
-  const lever = Math.max(1, Math.ceil(preset.size * preset.max));
   const tag = () => `cd${Date.now().toString(36)}${Math.random().toString(36).slice(2, 8)}`;
 
-  async function open({ sym, dir, price, limit = null, tp = null, sl = null }) {
+  async function open({ sym, dir, price, limit = null, tp = null, sl = null, maxLever = Infinity }) {
     const spec = await instrument(sym), lot = Number(spec.lotSz);
-    const sz = Math.floor((account.equity * preset.size) / (price * Number(spec.ctVal)) / lot + 1e-9) * lot;
+    const budget = account.equity * Math.min(preset.size, limits?.maxEntry ?? Infinity);
+    const sz = Math.floor(budget / (price * Number(spec.ctVal)) / lot + 1e-9) * lot;
     if (!(sz >= Number(spec.minSz))) throw new Error(`수량 ${sz}이 최소 ${spec.minSz}보다 작습니다`);
     const text = sz.toFixed(decimals(spec.lotSz)), id = tag();
-    await okx(credentials, "POST", "/api/v5/account/set-leverage", { instId: instId(sym), lever: String(Math.min(lever, Number(spec.lever) || lever)), mgnMode: "isolated", ...sideOf(dir) });
+    await okx(credentials, "POST", "/api/v5/account/set-leverage", { instId: instId(sym), lever: String(Math.min(lever, maxLever, Number(spec.lever) || lever)), mgnMode: "isolated", ...sideOf(dir) });
     const attach = sl || tp ? [{ attachAlgoClOrdId: id, ...(sl ? { slTriggerPx: toStep(sl, spec.tickSz), slOrdPx: "-1" } : {}), ...(tp ? { tpTriggerPx: toStep(tp, spec.tickSz), tpOrdPx: "-1" } : {}) }] : undefined;
     const [order] = await okx(credentials, "POST", "/api/v5/trade/order", {
-      instId: instId(sym), tdMode: "isolated", side: dir > 0 ? "buy" : "sell", ordType: limit ? "limit" : "market", sz: text,
+      instId: instId(sym), tdMode: "isolated", side: dir > 0 ? "buy" : "sell", ordType: limit ? "limit" : "market", sz: text, clOrdId: id,
       ...(limit ? { px: toStep(limit, spec.tickSz) } : {}), ...sideOf(dir), ...(attach ? { attachAlgoOrds: attach } : {}),
     });
-    return { sz: text, ordId: order?.ordId, tag: id };
+    return { sz: text, ordId: order?.ordId, tag: id, acct: credentials.live ? "live" : "demo", ...(sl ? { stop: sl } : {}) };
   }
 
   /** 고점(저점)에서 distance만큼 따라붙는 추적 손절. 거래소가 장중에 처리한다. */
@@ -335,11 +382,11 @@ async function demoTrader(credentials, preset) {
     });
   }
 
-  async function forget({ sym, demo }) {
+  async function forget({ sym, demo, keep = null }) {
     if (!demo?.tag) return;
     for (const types of ["conditional,oco", "move_order_stop"]) {
       const list = await okx(credentials, "GET", `/api/v5/trade/orders-algo-pending?instType=SWAP&instId=${instId(sym)}&ordType=${types}`).catch(() => []);
-      const mine = list.filter((algo) => String(algo.algoClOrdId ?? "").startsWith(demo.tag)).map((algo) => ({ algoId: algo.algoId, instId: instId(sym) }));
+      const mine = list.filter((algo) => String(algo.algoClOrdId ?? "").startsWith(demo.tag) && algo.algoClOrdId !== keep).map((algo) => ({ algoId: algo.algoId, instId: instId(sym) }));
       if (mine.length) await okx(credentials, "POST", "/api/v5/trade/cancel-algos", mine).catch(() => {});
     }
   }
@@ -347,8 +394,30 @@ async function demoTrader(credentials, preset) {
   async function close({ sym, dir, demo }) {
     if (!demo?.sz) return;
     // 거래소의 손절·익절이 먼저 정리했으면 줄일 포지션이 없다는 오류가 나는데, 그건 이미 끝난 것이다.
-    await okx(credentials, "POST", "/api/v5/trade/order", { instId: instId(sym), tdMode: "isolated", side: dir > 0 ? "sell" : "buy", ordType: "market", sz: demo.sz, reduceOnly: true, ...sideOf(dir) }).catch(() => {});
+    await okx(credentials, "POST", "/api/v5/trade/order", { instId: instId(sym), tdMode: "isolated", side: dir > 0 ? "sell" : "buy", ordType: "market", sz: demo.sz, reduceOnly: true, clOrdId: `${demo.tag}c`, ...sideOf(dir) }).catch(() => {});
     await forget({ sym, demo });
+  }
+
+  /** 주식 추세: 50일선이 오르면 걸어 둔 손절도 올린다. 손절이 비는 틈이 없게 새 손절을 먼저 걸고 예전 것을 지운다. */
+  async function restop({ sym, demo, stop }) {
+    const spec = await instrument(sym), id = `${demo.tag}s${Date.now().toString(36)}`;
+    await okx(credentials, "POST", "/api/v5/trade/order-algo", { instId: instId(sym), tdMode: "isolated", side: "sell", ordType: "conditional", sz: demo.sz, reduceOnly: true, slTriggerPx: toStep(stop, spec.tickSz), slOrdPx: "-1", algoClOrdId: id, ...sideOf(1) });
+    await forget({ sym, demo, keep: id });
+    return stop;
+  }
+
+  /** 실계좌 하루 손실 한도. 손익을 못 읽으면 안전하게 새 진입을 막는다. */
+  async function underLossLimit() {
+    if (!limits) return true;
+    try {
+      const pnl = await realizedToday(credentials);
+      const cap = account.equity * limits.dailyLoss;
+      if (pnl > -cap) return true;
+      lines.push(`${name} 오늘 확정 손익 ${pnl.toFixed(2)} USDT로 하루 손실 한도(자산의 ${limits.dailyLoss * 100}%, −${cap.toFixed(2)} USDT)에 닿아 새 진입을 멈춥니다`);
+    } catch (error) {
+      lines.push(`${name} 오늘 손익을 못 읽어 새 진입을 건너뜁니다: ${error.message}`);
+    }
+    return false;
   }
 
   async function cancel({ sym, demo }) {
@@ -359,62 +428,143 @@ async function demoTrader(credentials, preset) {
   async function attempt(label, work) {
     try {
       const value = await work();
-      lines.push(`모의 ${label}`);
+      lines.push(`${name} ${label}`);
       return value;
     } catch (error) {
-      lines.push(`모의 ${label} 실패: ${error.message}`);
+      lines.push(`${name} ${label} 실패: ${error.message}`);
       return null;
     }
   }
 
-  return { equity: account.equity, lines, open, trail, close, cancel, attempt };
+  return { name, equity: account.equity, lines, open, trail, close, cancel, restop, underLossLimit, attempt };
 }
 
-/** 주식: 매도 먼저, 그다음 매수. 진입한 수량은 entries[i].demo에 적어 둔다(청산 때 그만큼만 판다). */
-export async function demoExecute(credentials, { exits, entries, preset, prices }) {
-  const trader = await demoTrader(credentials, preset);
-  for (const x of exits) if (x.demo?.sz) await trader.attempt(`매도 ${x.sym} ${x.demo.sz}계약`, () => trader.close({ sym: x.sym, dir: 1, demo: x.demo }));
+/**
+ * 주문할 계좌 묶음. active: 새 진입을 넣을 계좌(실계좌를 켰으면 실계좌, 아니면 모의를 켰을 때 모의, 둘 다 아니면 없음).
+ * 이미 연 포지션의 청산·손절 이동은 그 포지션을 연 계좌(demo.acct)로 한다. 계좌마다 도우미는 한 번만 만든다.
+ */
+export function desk(config, preset) {
+  const creds = { live: liveCreds(config.okxTrade), demo: demoCreds(config.okx) };
+  const active = config.liveTrading && creds.live ? "live" : config.demoTrading && creds.demo ? "demo" : null;
+  const cache = {}, lever = Math.max(1, Math.ceil(exposureOf(presetOf(config)) - 1e-9));
+  const of = (acct = "demo") => {
+    if (!creds[acct]) return Promise.resolve(null);
+    cache[acct] ??= demoTrader(creds[acct], preset, { lever, limits: acct === "live" ? LIVE_LIMITS : null })
+      .catch((error) => ({ failed: true, lines: [`${acct === "live" ? "실계좌" : "모의"} 계좌 연결 실패: ${error.message}`] }));
+    return cache[acct];
+  };
+  const usable = async (acct) => {
+    const trader = await of(acct);
+    return trader && !trader.failed ? trader : null;
+  };
+  /** 알림 끝에 붙일 줄: 주문 결과와 새 진입 계좌 자산. */
+  async function summary() {
+    const traders = await Promise.all(Object.values(cache));
+    const main = active ? await of(active) : null;
+    const lines = traders.flatMap((t) => t.lines);
+    if (main && !main.failed) lines.push(`${main.name} 계좌 자산 ${main.equity.toFixed(2)} USDT`);
+    return lines.length ? { lines } : null;
+  }
+  return { active, creds, of, usable, summary };
+}
+
+/** 주식: 매도 → 추세 손절 올리기 → 새 매수(추세는 손절, IBS는 매도 지정가를 거래소에 같이 건다). 주문 정보는 entries[i].demo에 적는다. */
+export async function stockOrders(d, { exits, entries, keep = [], stopLines = {}, prices = {} }) {
+  for (const x of exits) {
+    const t = x.demo?.sz && (await d.usable(x.demo.acct));
+    if (t) await t.attempt(`매도 ${x.sym} ${x.demo.sz}계약`, () => t.close({ sym: x.sym, dir: 1, demo: x.demo }));
+  }
+  for (const p of keep) {
+    const stop = stopLines[p.sym] * 0.98;
+    if (p.kind !== "trend" || !p.demo?.stop || !(stop > p.demo.stop * 1.001)) continue;
+    const t = await d.usable(p.demo.acct);
+    if (t && (await t.attempt(`손절 올림 ${p.sym} → ${fmt(stop)}`, () => t.restop({ sym: p.sym, demo: p.demo, stop })))) p.demo.stop = stop;
+  }
+  const t = entries.length && d.active && (await d.usable(d.active));
+  if (!t || !(await t.underLossLimit())) return;
   for (const e of entries) {
-    const demo = await trader.attempt(`매수 ${e.sym}`, () => trader.open({ sym: e.sym, dir: 1, price: prices[e.sym] ?? e.price }));
+    const guard = e.kind === "trend" ? { sl: e.stopLine * 0.98 } : { tp: e.target + STRATEGIES.ibs.limitAtr * e.atr };
+    // 레버리지는 종목 단위라, 같은 종목을 IBS로 들고 있으면 추세 진입도 IBS 한도를 따른다(올리면 IBS 쪽 청산선이 다시 가까워진다).
+    const ibsHeld = e.kind === "ibs" || keep.some((p) => p.sym === e.sym && p.kind === "ibs" && p.demo?.acct === d.active);
+    const demo = await t.attempt(`매수 ${e.sym}`, () => t.open({ sym: e.sym, dir: 1, price: prices[e.sym] ?? e.price, ...guard, ...(ibsHeld ? { maxLever: STRATEGIES.ibs.maxLever } : {}) }));
     if (demo) e.demo = demo;
   }
-  return { equity: trader.equity, lines: trader.lines };
 }
 
-/** 코인: 청산·취소 → ICT 롱 추적 손절 걸기 → 새 진입. 손절·익절·추적은 거래소에 걸어 두어 장중에 바로 처리되게 한다. */
-async function demoCoins(credentials, result, preset) {
-  const trader = await demoTrader(credentials, preset);
+/** 코인: 청산·취소 → 추적 손절·불타기 → 새 진입. 손절·익절·추적은 거래소에 걸어 두어 장중에 바로 처리되게 한다. */
+export async function coinOrders(d, result) {
   for (const x of result.exits) {
-    if (x.demo) await trader.attempt(`청산 ${x.sym}`, () => trader.close(x));
-    if (x.added?.demo) await trader.attempt(`청산 ${x.sym} 불타기분`, () => trader.close({ ...x, demo: x.added.demo }));
-  }
-  for (const c of result.cancels) if (c.demo) await trader.attempt(`지정가 취소 ${c.sym}`, () => trader.cancel(c));
-  for (const p of result.keep) {
-    if (p.kind === "ictLong" && p.trailing && p.demo && !p.demo.trail) {
-      if (await trader.attempt(`추적 손절 ${p.sym}`, () => trader.trail({ ...p, distance: 3 * p.atr }).then(() => true))) p.demo.trail = true;
+    for (const [demo, label] of [[x.demo, `청산 ${x.sym}`], [x.added?.demo, `청산 ${x.sym} 불타기분`]]) {
+      const t = demo && (await d.usable(demo.acct));
+      if (t) await t.attempt(label, () => t.close({ ...x, demo }));
     }
-    // 불타기분: 시장가로 같은 크기를 더 사고, 손절은 지금 손절선, 추적 중이면 같은 폭으로 따로 건다.
-    if (p.added && p.demo && !p.added.demo) {
-      const demo = await trader.attempt(`불타기 ${p.sym}`, () => trader.open({ sym: p.sym, dir: p.dir, price: p.added.price, sl: p.stop }));
+  }
+  for (const c of result.cancels) {
+    const t = c.demo && (await d.usable(c.demo.acct));
+    if (t) await t.attempt(`지정가 취소 ${c.sym}`, () => t.cancel(c));
+  }
+  for (const p of result.keep) {
+    const t = p.demo && (await d.usable(p.demo.acct));
+    if (!t) continue;
+    if (p.kind === "ictLong" && p.trailing && !p.demo.trail) {
+      if (await t.attempt(`추적 손절 ${p.sym}`, () => t.trail({ ...p, distance: 3 * p.atr }).then(() => true))) p.demo.trail = true;
+    }
+    // 불타기분: 시장가로 같은 크기를 더 사고, 손절은 지금 손절선, 추적 중이면 같은 폭으로 따로 건다. 노출이 늘어나므로 하루 손실 한도를 지킨다.
+    if (p.added && !p.added.demo && (await t.underLossLimit())) {
+      const demo = await t.attempt(`불타기 ${p.sym}`, () => t.open({ sym: p.sym, dir: p.dir, price: p.added.price, sl: p.stop }));
       if (demo) p.added.demo = demo;
     }
     const distance = p.kind === "lshape" ? 4 * p.atr : 3 * p.atr;
     if (p.added?.demo && !p.added.demo.trail && (p.kind === "lshape" || p.trailing)) {
-      if (await trader.attempt(`추적 손절 ${p.sym} 불타기분`, () => trader.trail({ ...p, demo: p.added.demo, distance }).then(() => true))) p.added.demo.trail = true;
+      if (await t.attempt(`추적 손절 ${p.sym} 불타기분`, () => t.trail({ ...p, demo: p.added.demo, distance }).then(() => true))) p.added.demo.trail = true;
     }
   }
+  const t = result.entries.length && d.active && (await d.usable(d.active));
+  if (!t || !(await t.underLossLimit())) return;
   for (const e of result.entries) {
     const label = `${e.limit ? "지정가 " : ""}${e.dir > 0 ? "매수" : "매도"} ${e.sym}`;
-    const demo = await trader.attempt(label, () => trader.open({ sym: e.sym, dir: e.dir, price: e.entry, limit: e.limit ? e.entry : null, tp: e.tp, sl: e.stop }));
+    const demo = await t.attempt(label, () => t.open({ sym: e.sym, dir: e.dir, price: e.entry, limit: e.limit ? e.entry : null, tp: e.tp, sl: e.stop }));
     if (!demo) continue;
     e.demo = demo;
-    if (e.kind === "lshape") await trader.attempt(`추적 손절 ${e.sym}`, () => trader.trail({ sym: e.sym, dir: 1, demo, distance: 4 * e.atr }));
+    if (e.kind === "lshape") await t.attempt(`추적 손절 ${e.sym}`, () => t.trail({ sym: e.sym, dir: 1, demo, distance: 4 * e.atr }));
   }
-  return { equity: trader.equity, lines: trader.lines };
 }
 
-// ---------- 예약 실행 ----------
-const coinSlots = (state) => (state.coin?.positions?.length ?? 0) + (state.coin?.pending?.length ?? 0);
+// ---------- 체결 알림 ----------
+const UNIVERSE = new Set([...SYMBOLS, ...ICT_COINS].map(instId));
+const signed = (value) => `${value >= 0 ? "+" : ""}${value.toFixed(2)}`;
+
+/** OKX 체결 주문 하나를 알림 한 줄로. net: 수수료를 뺀 확정 손익(진입은 수수료만). */
+export async function fillLine(order) {
+  const sym = order.instId.replace(/-USDT-SWAP$/, ""), spec = await instrument(sym);
+  const qty = Number(order.accFillSz) * Number(spec.ctVal), px = Number(order.avgPx), value = qty * px;
+  const pnl = Number(order.pnl || 0), fee = Number(order.fee || 0), net = pnl + fee;
+  const closing = order.reduceOnly === "true" || pnl !== 0;
+  if (!closing) return { net, line: `🟢 ${order.side === "buy" ? "매수(롱)" : "매도(숏)"} 체결 · ${sym} ${+qty.toPrecision(6)} @ ${fmt(px)} (${value.toFixed(2)} USDT)` };
+  const cost = order.side === "sell" ? value - pnl : value + pnl;
+  const ours = String(order.clOrdId ?? "");
+  const kind = ours.startsWith("cd") && ours.endsWith("c") ? "신호 청산" : order.algoId || order.algoClOrdId ? (net < 0 ? "손절" : "익절") : "청산";
+  return { net, line: `${net < 0 ? "🛑" : "💰"} ${kind} 체결 · ${sym} ${+qty.toPrecision(6)} @ ${fmt(px)} · ${signed(net)} USDT (${pct(cost > 0 ? pnl / cost : 0)})` };
+}
+
+/**
+ * 계좌 하나의 새 체결(스크리너 종목만)을 찾는다. mark: { since, seen: [ordId], total } (처음이면 지금부터 센다).
+ * orders-history는 최근 7일·생성 시각 순이라 오래 걸려 있던 지정가도 잡히도록 날짜로 거르지 않고 ordId로 중복을 뺀다.
+ */
+export async function newFills(credentials, mark, now = Date.now()) {
+  if (!mark) return { mark: { since: now, seen: [], total: 0 }, lines: [] };
+  const list = await okx(credentials, "GET", "/api/v5/trade/orders-history?instType=SWAP&state=filled&limit=100");
+  const fresh = list.filter((o) => UNIVERSE.has(o.instId) && Number(o.uTime) >= mark.since - 60_000 && !mark.seen.includes(o.ordId)).sort((a, b) => Number(a.uTime) - Number(b.uTime));
+  if (!fresh.length) return { mark, lines: [] };
+  const lines = [];
+  let total = mark.total;
+  for (const order of fresh) {
+    const { line, net } = await fillLine(order);
+    total += net;
+    lines.push(line);
+  }
+  return { mark: { since: Math.max(mark.since, ...fresh.map((o) => Number(o.uTime))), seen: [...mark.seen, ...fresh.map((o) => o.ordId)].slice(-300), total }, lines };
+}
 
 async function loadCoins(now) {
   const series = {}, failed = [];
@@ -429,9 +579,9 @@ async function loadCoins(now) {
 }
 
 /**
- * settings(): { enabled, preset, demoTrading, okx: {key, secret, passphrase} }
+ * settings(): { enabled, preset, demoTrading, okx: 모의 키, liveTrading, okxTrade: 실계좌 거래 키, okxRead: 실계좌 읽기 키 }
  * loadState()/saveState(state): { lastDay, lastRun, positions, history, lastReport, coin: { lastBar, positions, pending, lastReport } }
- * broadcast(title, body, photos): 텔레그램·디스코드로 보낸다. notifyLocal(title, body): 기기 알림(없어도 됨).
+ * broadcast(title, body, photos): 텔레그램·디스코드로 보낸다. photos는 사진 배열의 Promise일 수 있다(글을 먼저 보내고 기다린다). notifyLocal(title, body): 기기 알림(없어도 됨).
  * renderImage(svg) → PNG Buffer: 매수 신호 차트 사진용(없거나 실패하면 글만 보낸다).
  * 주식(미국장 마감 뒤 하루 한 번)과 코인(4시간봉 마감마다)은 같은 상태 파일을 쓰므로 한 줄로 차례차례 돌린다.
  */
@@ -460,7 +610,7 @@ export function createScreener({ settings, loadState, saveState, broadcast, noti
   async function stocks({ manual }) {
     const config = await settings();
     const state = await loadState();
-    const preset = PRESETS[config.preset] ?? PRESETS.balanced;
+    const preset = presetOf(config);
     const now = Date.now();
     const spy = await loadDaily("SPY", now);
     const session = dayOf(spy.at(-1).time);
@@ -477,17 +627,17 @@ export function createScreener({ settings, loadState, saveState, broadcast, noti
     const result = evaluate(series, state.positions ?? [], preset, session, taken);
     if (!fresh || !state.lastDay) return { fresh: false, session, preview: formatReport({ session, result, preset, prices, taken, account: await account(config) }), failed };
 
-    let demo = null;
-    if (config.demoTrading && config.okx?.key) {
-      demo = await demoExecute(config.okx, { exits: result.exits, entries: result.entries, preset, prices }).catch((error) => ({ lines: [`모의투자 오류: ${error.message}`] }));
-    }
+    const d = desk(config, preset);
+    const stopLines = Object.fromEntries(result.holding.filter((h) => h.stopLine).map((h) => [h.sym, h.stopLine]));
+    const demo = await stockOrders(d, { exits: result.exits, entries: result.entries, keep: result.keep, stopLines, prices })
+      .then(() => d.summary(), (error) => ({ lines: [`자동매매 오류: ${error.message}`] }));
     let report = formatReport({ session, result, preset, prices, demo, taken, account: await account(config) });
     if (failed.length) report += `\n일봉을 못 받은 종목: ${failed.join(", ")}`;
     const positions = [...result.keep, ...result.entries.map((e) => ({ sym: e.sym, kind: e.kind, day: e.day, lastDay: e.day, entry: e.price, held: 0, ...(e.demo ? { demo: e.demo } : {}) }))];
     const history = [...(state.history ?? []), ...result.exits.map(({ sym, kind, day, lastDay, entry, exit, ret, why }) => ({ sym, kind, day, exitDay: lastDay, entry, exit, ret, why }))].slice(-300);
     await saveState({ ...state, lastDay: session, lastRun: now, positions, history, lastReport: report });
     const title = `ChartDesk 주식선물 신호 · 매수 ${result.entries.length} 매도 ${result.exits.length}`;
-    const sent = await broadcast(title, report, await charts(result.entries, (e) => stockChartSvg(e, series[e.sym])));
+    const sent = await broadcast(title, report, charts(result.entries, (e) => stockChartSvg(e, series[e.sym])));
     if (result.entries.length || result.exits.length) notifyLocal?.(title, [...result.entries.map((e) => `매수 ${e.sym}`), ...result.exits.map((x) => `매도 ${x.sym}`)].join(" · "));
     return { fresh: true, session, report, sent };
   }
@@ -505,7 +655,7 @@ export function createScreener({ settings, loadState, saveState, broadcast, noti
       await saveState({ ...state, coin: { lastBar, positions: [], pending: [] } });
       return { fresh: true, lastBar, started: true };
     }
-    const preset = PRESETS[config.preset] ?? PRESETS.balanced;
+    const preset = presetOf(config);
     const { series, failed } = await loadCoins(now);
     if (!series.BTC) throw new Error("BTC 4시간봉을 받지 못했습니다");
     const shared = !preset.coin, coinPreset = preset.coin ? { ...preset, ...preset.coin } : preset;
@@ -513,8 +663,8 @@ export function createScreener({ settings, loadState, saveState, broadcast, noti
     const used = () => (shared ? state.positions?.length ?? 0 : 0) + result.keep.length + result.keep.filter((p) => p.added).length + result.waiting.length + result.entries.length;
     if (!fresh || !book.lastBar) return { fresh: false, lastBar, preview: formatCoinReport(result, used(), preset, await account(config)), failed };
 
-    let demo = null;
-    if (config.demoTrading && config.okx?.key) demo = await demoCoins(config.okx, result, coinPreset).catch((error) => ({ lines: [`모의투자 오류: ${error.message}`] }));
+    const d = desk(config, coinPreset);
+    const demo = await coinOrders(d, result).then(() => d.summary(), (error) => ({ lines: [`자동매매 오류: ${error.message}`] }));
     const opened = result.entries.map((e) => openFromEntry(e, result.last));
     const coin = {
       lastBar: result.last,
@@ -522,7 +672,7 @@ export function createScreener({ settings, loadState, saveState, broadcast, noti
       pending: [...result.waiting, ...opened.filter((p) => p.cancel !== undefined)],
     };
     let report = formatCoinReport(result, used(), preset, await account(config));
-    if (demo) report += `\n${[...demo.lines, demo.equity === undefined ? "" : `모의 계좌 자산 ${demo.equity.toFixed(2)} USDT`].filter(Boolean).join("\n")}`;
+    if (demo) report += `\n${demo.lines.join("\n")}`;
     if (failed.length) report += `\n4시간봉을 못 받은 코인: ${failed.join(", ")}`;
     coin.lastReport = report;
     const history = [...(state.history ?? []), ...result.exits.map((x) => ({ sym: x.sym, kind: x.kind, coin: true, day: new Date(x.opened * 1000).toISOString(), exitDay: new Date(x.lastBar * 1000).toISOString(), entry: x.entry, exit: x.exit, ret: x.ret, ...(x.added ? { addRet: x.addRet } : {}), why: x.why }))].slice(-300);
@@ -531,7 +681,7 @@ export function createScreener({ settings, loadState, saveState, broadcast, noti
     const happened = result.exits.length + result.fills.length + result.cancels.length + result.entries.length;
     if (!happened) return { fresh: true, lastBar, report };
     const title = `ChartDesk 코인 신호 · 진입 ${result.entries.length} 청산 ${result.exits.length}`;
-    const sent = await broadcast(title, report, await charts(result.entries, (e) => coinChartSvg(e, series[e.sym])));
+    const sent = await broadcast(title, report, charts(result.entries, (e) => coinChartSvg(e, series[e.sym])));
     notifyLocal?.(title, [...result.entries.map((e) => `${e.dir > 0 ? "롱" : "숏"} ${e.sym}`), ...result.exits.map((x) => `청산 ${x.sym}`)].join(" · ") || "체결·취소 소식");
     return { fresh: true, lastBar, report, sent };
   }
@@ -543,16 +693,17 @@ export function createScreener({ settings, loadState, saveState, broadcast, noti
     const syms = [...new Set([...(book?.positions ?? []), ...(book?.pending ?? [])].map((p) => p.sym))];
     if (!book?.lastBar || !syms.length) return;
     const config = await settings();
-    const preset = PRESETS[config.preset] ?? PRESETS.balanced, coinPreset = preset.coin ? { ...preset, ...preset.coin } : preset;
+    const preset = presetOf(config), coinPreset = preset.coin ? { ...preset, ...preset.coin } : preset;
     const minutes = {};
     for (const sym of syms) minutes[sym] = (await loadMinutes(sym).catch(() => [])).filter((m) => m.time >= book.lastBar + BAR);
     const free = coinPreset.max - (preset.coin ? 0 : state.positions?.length ?? 0) - book.positions.length - book.positions.filter((p) => p.added).length - (book.pending?.length ?? 0);
     const { alerts, adds } = watchCoins(book, minutes, { pyramid: coinPreset.pyramid ?? 0, free });
     if (!alerts.length) return;
     let lines = alerts;
-    if (adds.length && config.demoTrading && config.okx?.key) {
-      const demo = await demoCoins(config.okx, { exits: [], cancels: [], keep: adds, entries: [] }, coinPreset).catch((error) => ({ lines: [`모의투자 오류: ${error.message}`] }));
-      lines = [...alerts, ...demo.lines];
+    if (adds.length) {
+      const d = desk(config, coinPreset);
+      const demo = await coinOrders(d, { exits: [], cancels: [], keep: adds, entries: [] }).then(() => d.summary(), (error) => ({ lines: [`자동매매 오류: ${error.message}`] }));
+      if (demo) lines = [...alerts, ...demo.lines];
     }
     await saveState({ ...state, coin: book });
     const title = `ChartDesk 코인 가격 도달 · ${alerts.length}건`;
@@ -563,12 +714,67 @@ export function createScreener({ settings, loadState, saveState, broadcast, noti
   /** manual: 지금 확인. 이미 처리한 봉이면 상태와 주문은 그대로 두고 미리보기만 돌려준다. */
   const run = ({ manual = false } = {}) => serial(async () => ({ stocks: await stocks({ manual }), coins: await coins({ manual }) }));
 
+  /** 거래소에서 실제로 체결된 주문(진입·손절·익절·신호 청산)을 찾아 계좌별로 알린다. 손익은 OKX가 계산한 값에 수수료를 더한 것. */
+  async function fills() {
+    const config = await settings();
+    const creds = { live: liveCreds(config.okxTrade), demo: demoCreds(config.okx) };
+    const state = await loadState();
+    const marks = { ...(state.fills ?? {}) };
+    let changed = false;
+    for (const acct of ["live", "demo"]) {
+      if (!creds[acct]) continue;
+      const found = await newFills(creds[acct], marks[acct]).catch((error) => (console.error("체결 확인:", error?.message ?? error), null));
+      if (!found || found.mark === marks[acct]) continue;
+      marks[acct] = found.mark;
+      changed = true;
+      if (!found.lines.length) continue;
+      const today = acct === "live" ? await realizedToday(creds.live).catch(() => null) : null;
+      found.lines.push(`누적 확정 손익 ${signed(found.mark.total)} USDT${today === null ? "" : ` · 오늘 ${signed(today)} USDT`}`);
+      const title = `ChartDesk ${acct === "live" ? "실계좌" : "모의"} 체결 · ${found.lines.length - 1}건`;
+      await broadcast(title, found.lines.join("\n"));
+      notifyLocal?.(title, found.lines[0]);
+    }
+    if (changed) await saveState({ ...(await loadState()), fills: marks });
+  }
+
+  /** 실계좌 자동매매를 멈출 때 closeAll이면 실계좌로 연 우리 포지션을 시장가로 정리하고 대기 지정가를 지운다. */
+  const stopLive = ({ closeAll = false } = {}) => serial(async () => {
+    if (!closeAll) return [];
+    const config = await settings();
+    const d = desk({ okxTrade: config.okxTrade }, PRESETS.balanced);
+    const t = await d.usable("live");
+    if (!t) return ["실계좌 거래 키가 없거나 연결하지 못해 정리하지 못했습니다"];
+    const state = await loadState();
+    const mine = (p) => p.demo?.acct === "live";
+    for (const p of (state.positions ?? []).filter(mine)) {
+      await t.attempt(`정리 ${p.sym}`, () => t.close({ sym: p.sym, dir: 1, demo: p.demo }));
+      delete p.demo;
+    }
+    for (const p of state.coin?.positions ?? []) {
+      if (p.added?.demo?.acct === "live") {
+        await t.attempt(`정리 ${p.sym} 불타기분`, () => t.close({ ...p, demo: p.added.demo }));
+        delete p.added.demo;
+      }
+      if (mine(p)) {
+        await t.attempt(`정리 ${p.sym}`, () => t.close(p));
+        delete p.demo;
+      }
+    }
+    for (const c of (state.coin?.pending ?? []).filter(mine)) {
+      await t.attempt(`지정가 취소 ${c.sym}`, () => t.cancel(c));
+      delete c.demo;
+    }
+    await saveState(state);
+    return t.lines;
+  });
+
   let lastStockCheck = 0;
   async function tick() {
     try {
       if (!(await settings()).enabled) return;
       await serial(() => coins({ manual: false }));
       await serial(watch);
+      await serial(fills);
       // 야후는 5분에 한 번만 묻는다.
       if (Date.now() - lastStockCheck >= 5 * 60_000) {
         lastStockCheck = Date.now();
@@ -594,5 +800,5 @@ export function createScreener({ settings, loadState, saveState, broadcast, noti
     setInterval(tick, 60_000).unref?.();
   }
 
-  return { run, tick, start, announce };
+  return { run, tick, start, announce, stopLive, fills };
 }

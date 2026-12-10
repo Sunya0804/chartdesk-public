@@ -2302,6 +2302,73 @@ window.ChartDeskIndicators = (() => {
 
 	const pivotDots = (k, label, back) => ({ k, label, type: 'dots', color: '#9ca3af', fixedColor: true, shift: back });
 
+
+	function drawTradeRanges(context, view, trades, paint, labels, showLabels, price) {
+		for (const trade of trades) {
+			const ax = view.barX(trade.from), bx = view.barX(trade.to);
+			if (ax === null || bx === null || bx < 0 || ax > view.width) continue;
+			const ay = view.priceY(trade.entry), by = view.priceY(trade.endPrice);
+			if (ay === null || by === null) continue;
+			const gain = trade.dir * (trade.endPrice - trade.entry) / trade.entry * 100;
+			const color = paint(gain > 0 ? '#3b82f6' : gain < 0 ? '#ef4444' : '#9ca3af');
+			context.fillStyle = tint(color, 0.12);
+			context.fillRect(ax, Math.min(ay, by), Math.max(2, bx - ax), Math.max(2, Math.abs(by - ay)));
+			context.strokeStyle = color;
+			context.lineWidth = 1;
+			context.setLineDash([4, 3]);
+			context.beginPath();
+			context.moveTo(ax, ay);
+			context.lineTo(bx, by);
+			context.stroke();
+			context.setLineDash([]);
+			const priority = trade === trades.at(-1);
+			if ((showLabels || priority) && trade.open && bx <= view.width) {
+				const text = '보유 중 ' + (trade.dir > 0 ? '매수가 ' : '진입가 ') + price(trade.entry) + ' · ' + (gain >= 0 ? '+' : '') + gain.toFixed(1) + '%';
+				labels.push({ x: bx, y: by - 12, text, color, priority, pill: true, below: false });
+			}
+		}
+	}
+
+	function drawStrategyLabels(context, view, labels) {
+		const placed = [];
+		context.font = `bold 11px ${ view.font }`;
+		context.textAlign = 'center';
+		for (const label of labels.sort((a, b) => Number(!!b.priority) - Number(!!a.priority))) {
+			const width = Math.min(view.width, context.measureText(label.text).width + 12);
+			const preferred = Math.max(0, Math.min(view.width - width, label.x - width / 2));
+			const positions = [preferred];
+			if (label.priority) {
+				// 필수 라벨이 두 줄을 모두 차지하면 가장 가까운 옆자리도 확인한다.
+				const sides = placed.flatMap(r => [r.left - width - 2, r.right + 2]);
+				positions.push(...sides.filter(x => x >= 0 && x + width <= view.width)
+					.sort((a, b) => Math.abs(a - preferred) - Math.abs(b - preferred)));
+			}
+			let slot;
+			for (const left of positions) {
+				const right = left + width;
+				const y = [label.y, label.y + (label.below ? 21 : -21)].find(y =>
+					placed.every(r => right + 2 <= r.left || left >= r.right + 2 || Math.abs(y - r.y) >= 21));
+				if (y !== undefined) {
+					slot = { left, right, y };
+					break;
+				}
+			}
+			if (!slot) continue;
+			placed.push(slot);
+			const { left, y } = slot;
+			context.fillStyle = label.color;
+			if (label.pill) {
+				context.beginPath();
+				context.roundRect(left, y - 9, width, 18, 9);
+				context.fill();
+				context.fillStyle = 'rgba(0,0,0,0.34)';
+				context.fill();
+				context.fillStyle = '#fff';
+			}
+			context.fillText(label.text, left + width / 2, y, Math.max(1, width - 12));
+		}
+	}
+
 	/** 선으로 그릴 수 없는 부분(신호 표시, 상자, 선분)을 가격 차트 위에 그린다. 색은 'up'/'down'이면 화면의 상승·하락 색을 쓴다. */
 	function drawShapes(context, view, data) {
 		const paint = color => (color === 'up' ? view.up : color === 'down' ? view.down : color);
@@ -2309,6 +2376,10 @@ window.ChartDeskIndicators = (() => {
 		context.save();
 		context.font = `10px ${ view.font }`;
 		context.textBaseline = 'middle';
+		const labels = [];
+		const showLabels = data.trades && (data.trades.length || data.marks?.length) && Math.abs(x(1) - x(0)) >= 12;
+		const price = value => view.formatPrice?.(value) ?? bulldanFormat(value, 'price', data.pricePrecision);
+		if (data.trades) drawTradeRanges(context, view, data.trades, paint, labels, showLabels, price);
 		for (const box of data.boxes ?? []) {
 			const [top, bottom, from] = [view.priceY(box.top), view.priceY(box.bottom), x(box.from)];
 			if (top === null || bottom === null || from === null) continue;
@@ -2336,7 +2407,10 @@ window.ChartDeskIndicators = (() => {
 			context.lineTo(bx + (ax === bx && ay === by && seg.point ? 4 : 0), by);
 			context.stroke();
 			context.setLineDash([]);
-			if (seg.text) {
+			if (seg.text && data.trades) {
+				if (bx >= 0 && bx <= view.width) labels.push({ x: bx, y: by + 12, text: seg.text + ' ' + price(seg.pb), color: paint(seg.color), below: true, priority: true, pill: true });
+			}
+			else if (seg.text) {
 				context.fillStyle = paint(seg.color);
 				context.textAlign = 'left';
 				context.fillText(seg.text, Math.min(view.width - 40, bx + 4), by + (seg.textUp ? -8 : 8));
@@ -2344,6 +2418,26 @@ window.ChartDeskIndicators = (() => {
 		}
 		context.textAlign = 'center';
 		for (const mark of data.marks ?? []) {
+			if (mark.style === 'pill' || mark.style === 'star') {
+				const at = x(mark.i), y = view.priceY(mark.anchor);
+				if (at === null || y === null || at < 0 || at > view.width) continue;
+				const sign = mark.below ? 1 : -1, tip = y + sign * 5;
+				const color = paint(mark.color), star = mark.style === 'star';
+				const size = star ? 4 : 6;
+				context.fillStyle = color;
+				context.beginPath();
+				context.moveTo(at, tip);
+				context.lineTo(at - size, tip + sign * 8);
+				context.lineTo(at + size, tip + sign * 8);
+				context.closePath();
+				context.fill();
+				const priority = mark.tradeIndex !== undefined && mark.tradeIndex === data.trades.length - 1;
+				if (showLabels || priority) {
+					const text = star ? mark.label : mark.label + ' ' + price(mark.price) + (mark.exit ? ' ' + mark.text : '');
+					labels.push({ x: at, y: tip + sign * 20, text, color, below: mark.below, priority, pill: !star });
+				}
+				continue;
+			}
 			const [at, y] = [x(mark.i), view.priceY(mark.price)];
 			if (at === null || y === null || at < -10 || at > view.width + 10) continue;
 			const color = paint(mark.color ?? (mark.dir > 0 ? 'up' : 'down'));
@@ -2358,6 +2452,7 @@ window.ChartDeskIndicators = (() => {
 			if (mark.text) context.fillText(mark.text, at, tip + (mark.dir > 0 ? 15 : -15));
 			if (mark.subtitle) context.fillText(mark.subtitle, at, tip + (mark.dir > 0 ? 28 : -28), view.width - 12);
 		}
+		if (labels.length) drawStrategyLabels(context, view, labels);
 		drawIndicatorNotes(context, view, data);
 		context.restore();
 	}
@@ -3638,12 +3733,39 @@ window.ChartDeskIndicators = (() => {
 				}]), ...divergenceSignals().slice(0, 2).map(([id, label, fn]) => [id, label, (out, s, p) => fn(out, s, bulldanSettings(p))]),
 			] })));
 
+
+	function strategyDrawData(s, marks, segs, context) {
+		const trades = [], active = new Map();
+		const drawMarks = marks.map(mark => {
+			const coin = !!mark.kind, entry = coin ? mark.kind === 'entry' : mark.dir > 0;
+			const star = mark.kind === 'confluence', below = (entry || star) && mark.dir > 0;
+			const key = mark.key ?? mark.strategy;
+			let label = mark.text, tradeIndex;
+			if (entry) {
+				const trade = { strategy: mark.strategy, dir: mark.dir, from: mark.i, to: s.n - 1, entry: mark.price, endPrice: s.c.at(-1), open: true };
+				tradeIndex = trades.length;
+				active.set(key, tradeIndex);
+				trades.push(trade);
+				const action = coin ? (below ? '롱' : '숏') : '매수';
+				label = action + ' ' + mark.strategy.replace(/ (롱|숏)$/, '');
+			}
+			else if (!star) {
+				tradeIndex = active.get(key);
+				if (tradeIndex !== undefined) Object.assign(trades[tradeIndex], { to: mark.i, endPrice: mark.price, open: false });
+				active.delete(key);
+				label = '매도';
+			}
+			return { ...mark, tradeIndex, exit: !entry && !star, style: star ? 'star' : 'pill', anchor: below ? s.l[mark.i] : s.h[mark.i], below, label };
+		});
+		return { marks: drawMarks, segs, trades, pricePrecision: context?.pricePrecision };
+	}
+
 	// 주식 전략은 같은 봉에 신호가 나와도 보유 기간과 청산을 각각 계산한다.
 	function stockStrategyCalc(s, p, context, group) {
 		const useIbs = group !== 'growth' || p?.ibs >= 1, useTrend = group !== 'tech';
 		const ma200 = sma(s.c, 200), ma50 = useTrend ? sma(s.c, 50) : null;
 		const marks = [], segs = [];
-		let ibsLine = null, trendEntry = null;
+		let ibsLine = null, trendEntry = null, trendLine = null;
 		const record = (i, entry, strategy, level, expired = false) => {
 			const price = s.c[i], buy = i === entry, dir = buy ? 1 : -1;
 			const gain = (price / s.c[entry] - 1) * 100;
@@ -3665,7 +3787,7 @@ window.ChartDeskIndicators = (() => {
 				}
 			}
 			else if (useIbs && close > ma200[i] && s.h[i] > s.l[i] && (close - s.l[i]) / (s.h[i] - s.l[i]) < 0.2) {
-				ibsLine = { a: i, b: i, pa: s.h[i], pb: s.h[i], color: '#3b82f6', dash: [4, 3], text: '매도 기준', point: true };
+				ibsLine = { a: i, b: i, pa: s.h[i], pb: s.h[i], color: '#3b82f6', dash: [4, 3], point: true };
 				segs.push(ibsLine);
 				record(i, i, 'IBS', s.h[i]);
 			}
@@ -3675,6 +3797,7 @@ window.ChartDeskIndicators = (() => {
 				const previous = ma50[i - 1];
 				segs.push({ a: i - 1, b: i, pa: previous, pb: previous, color: '#f97316', dash: [], text: '' });
 				if (stop !== previous) segs.push({ a: i, b: i, pa: previous, pb: stop, color: '#f97316', dash: [], text: '' });
+				trendLine = segs.at(-1);
 				if (close < stop || i - trendEntry >= 300) {
 					record(i, trendEntry, '추세', stop, close >= stop);
 					trendEntry = null;
@@ -3683,10 +3806,13 @@ window.ChartDeskIndicators = (() => {
 			else if (stop > ma200[i] && crossUp(s.c, ma50, i)) {
 				trendEntry = i;
 				record(i, i, '추세', stop);
-				segs.push({ a: i, b: i, pa: stop, pb: stop, color: '#f97316', dash: [], text: 'SMA50 손절선', point: true });
+				segs.push({ a: i, b: i, pa: stop, pb: stop, color: '#f97316', dash: [], point: true });
+				trendLine = segs.at(-1);
 			}
 		}
-		const draw = { marks, segs };
+		if (ibsLine) ibsLine.text = '매도 기준';
+		if (trendEntry !== null) trendLine.text = 'SMA50 손절선';
+		const draw = strategyDrawData(s, marks, segs, context);
 		if (context?.interval && context.interval !== '1d') {
 			draw.lines = ['백테스트는 일봉 기준'];
 			draw.tones = ['warn'];
@@ -3757,7 +3883,7 @@ window.ChartDeskIndicators = (() => {
 		const orders = { ictLong: coinIctOrders(s, context, 1, lows, highs), ictShort: coinIctOrders(s, context, -1, highs, lows) };
 		const pending = new Map(), positions = new Map(), lastEntries = new Map(), lastStars = new Map();
 		const marks = [], segs = [];
-		let nextSetup = 0;
+		let nextSetup = 0, lastClosed = -1;
 		const record = mark => {
 			let offset = 0;
 			for (let j = marks.length - 1; j >= 0 && marks[j].i === mark.i; j--) {
@@ -3789,6 +3915,7 @@ window.ChartDeskIndicators = (() => {
 			lastEntries.set(key, mark);
 		};
 		for (let i = 0; i < s.n && bulldanClosed(s, i, context); i++) {
+			lastClosed = i;
 			const close = s.c[i], up = ma200[i] !== null && ma50[i] > ma200[i] && close > ma200[i];
 			const mixed = ma200[i] !== null && !up && !(ma50[i] < ma200[i] && close < ma200[i]);
 			// 지정가는 MSS 다음 봉부터 12번째 봉까지 체결할 수 있다.
@@ -3841,7 +3968,18 @@ window.ChartDeskIndicators = (() => {
 				if (order && up && !positions.has(key) && !pending.has(key)) pending.set(key, order);
 			}
 		}
-		const draw = { marks, segs };
+		for (const pos of positions.values()) {
+			pos.stopLine.text = '손절';
+			if (pos.targetLine) pos.targetLine.text = '목표';
+		}
+		for (const order of pending.values()) {
+			const entryLine = level(order.i, order.entry, order.dir > 0 ? '#22c55e' : '#ef4444', [4, 3]);
+			const stopLine = level(order.i, order.stop, '#ef4444', [4, 3]);
+			entryLine.b = stopLine.b = lastClosed;
+			entryLine.text = order.dir > 0 ? '롱 지정가' : '숏 지정가';
+			stopLine.text = '손절';
+		}
+		const draw = strategyDrawData(s, marks, segs, context);
 		if (context?.interval && context.interval !== '4h') {
 			draw.lines = ['백테스트는 4시간봉 기준'];
 			draw.tones = ['warn'];

@@ -4559,7 +4559,7 @@
 		box.hidden = true;
 		if (window.chartdeskApp?.platform === 'android' || window.ChartDeskNative) return box;
 
-		const message = el('p', { class: 'hint', role: 'status', 'aria-live': 'polite' });
+		const message = el('p', { class: 'hint', role: 'status', 'aria-live': 'polite', style: 'white-space: pre-line' });
 		const controls = el('fieldset', { 'aria-label': '스크리너 설정' });
 		const account = el('div', { class: 'hint' });
 		const results = el('div', {});
@@ -4568,6 +4568,8 @@
 		const demo = el('input', { type: 'checkbox' });
 		const modes = el('div', { class: 'screener-modes', role: 'group', 'aria-label': '운용 방식' });
 		const radios = [];
+		const exposures = el('div', { class: 'screener-modes', role: 'group', 'aria-label': '노출 배수 (레버리지)' });
+		const exposureRadios = [];
 		const demoBadge = el('span', {});
 		const readBadge = el('span', {});
 		const keyLabels = ['API 키', '시크릿', '암호 (Passphrase)'];
@@ -4595,6 +4597,27 @@
 		const disconnect = button('연결 끊기', () => {
 			if (confirm('실계좌 읽기 키를 지울까요?')) return changeReadAccount('DELETE');
 		}, 'clear-btn');
+		const tradeBadge = el('span', {});
+		const tradeHint = el('span', { class: 'hint' });
+		const tradeLimits = el('p', { class: 'hint' });
+		const live = el('input', { type: 'checkbox', 'aria-label': '실계좌 자동매매' });
+		const tradeKeys = keyLabels.map(label => el('input', {
+			type: 'password', placeholder: label, 'aria-label': `실계좌 거래 ${ label }`, autocomplete: 'off', spellcheck: 'false',
+		}));
+		const tradeForm = el('div', { class: 'sync-row screener-keys' },
+			...tradeKeys.map((input, i) => credentialField(keyLabels[i], input)), button('연결', () => {
+				const [key, secret, passphrase] = tradeKeys.map(input => input.value.trim());
+				if (!key || !secret || !passphrase) {
+					message.textContent = '실계좌 거래 키 세 칸을 모두 넣으세요.';
+					return;
+				}
+				return save({ okxTrade: { key, secret, passphrase } });
+			}));
+		const tradeSaved = el('div', { class: 'sync-row' }, tradeHint, button('연결 끊기', () => {
+			if (confirm('실계좌 거래 키를 지우고 실계좌 자동매매를 끌까요?')) return save({ okxTrade: null });
+		}, 'clear-btn'));
+		const stopButtons = el('div', { class: 'sync-row' },
+			button('자동매매 멈춤', () => stopLive(false)), button('멈추고 실계좌 포지션 정리', () => stopLive(true)));
 		let readRequest = 0;
 		let state;
 
@@ -4656,8 +4679,9 @@
 			});
 		}
 
+		const percent = ratio => Number((ratio * 100).toFixed(2));
+
 		function addModes(presets) {
-			const percent = ratio => Number((ratio * 100).toFixed(2));
 			for (const [id, preset] of Object.entries(presets)) {
 				const { size, max, coin } = preset;
 				const slots = coin
@@ -4680,15 +4704,37 @@
 			}
 		}
 
+		function addExposures(options) {
+			for (const { value, name, note } of options) {
+				const radio = el('input', { type: 'radio', name: 'screener-exposure', value });
+				radio.addEventListener('change', () => save({ exposure: value }));
+				exposureRadios.push(radio);
+				exposures.append(el('div', { class: 'preset-card' },
+					el('label', {}, radio, el('span', {}, el('b', { text: name }), el('small', { text: note })))));
+			}
+		}
+
 		function drawSettings() {
 			enabled.checked = state.enabled;
 			radios.forEach(radio => { radio.checked = radio.value === state.preset; });
+			exposureRadios.forEach(radio => { radio.checked = radio.value === String(state.exposure); });
 			demo.checked = state.okx.connected && state.demoTrading;
 			demo.disabled = !state.okx.connected;
 			showConnection(demoBadge, state.okx.connected);
 			hint.textContent = state.okx.hint;
 			savedKey.hidden = !state.okx.connected;
 			keyForm.hidden = state.okx.connected;
+
+			const { connected, hint: keyHint } = state.okxTrade;
+			const { maxEntry, dailyLoss } = state.liveLimits;
+			showConnection(tradeBadge, connected);
+			tradeForm.hidden = connected;
+			tradeSaved.hidden = !connected;
+			tradeHint.textContent = keyHint;
+			live.disabled = !connected;
+			live.checked = state.liveTrading;
+			stopButtons.hidden = !state.liveTrading;
+			tradeLimits.textContent = `켜면 새 신호부터 모의 대신 실계좌로, 운용 방식의 비중 그대로 주문합니다. 안전장치: 1회 최대 자산의 ${ percent(maxEntry) }%, 하루 확정 손실이 자산의 ${ percent(dailyLoss) }%면 그날 새 진입을 멈춥니다.`;
 		}
 
 		async function loadAccount() {
@@ -4711,6 +4757,7 @@
 			box.hidden = !state;
 			if (!state) return;
 			if (!radios.length) addModes(state.presets);
+			if (!exposureRadios.length) addExposures(state.exposures);
 			drawSettings();
 			book.replaceChildren(...screenerBook(state));
 		}
@@ -4747,9 +4794,28 @@
 					keys.forEach(input => { input.value = ''; });
 					loadAccount();
 				}
+				if (body.okxTrade) tradeKeys.forEach(input => { input.value = ''; });
 				message.textContent = '저장했습니다.';
 			});
 		}
+
+		function stopLive(closeAll) {
+			if (closeAll && !confirm('자동매매를 멈추고 앱이 실계좌로 연 포지션을 시장가로 정리할까요?')) return;
+			return action('실계좌 자동매매 멈추는 중…', async () => {
+				const next = await screenerRequest('live/stop', { closeAll });
+				showState(next);
+				message.textContent = next.lines?.join('\n') || '실계좌 자동매매를 멈췄습니다.';
+			});
+		}
+
+		live.addEventListener('change', () => {
+			const { maxEntry, dailyLoss } = state.liveLimits;
+			if (live.checked && !confirm(`OKX 실계좌로 실제 주문을 넣습니다.\n운용 방식 비중 그대로 주문하고, 1회 최대 자산의 ${ percent(maxEntry) }%, 하루 확정 손실이 자산의 ${ percent(dailyLoss) }%면 그날 새 진입을 멈춥니다.\n켤까요?`)) {
+				live.checked = false;
+				return;
+			}
+			return save({ liveTrading: live.checked });
+		});
 
 		const run = button('지금 확인', () => action('주식·코인 확인 중…', async () => {
 			const { stocks, coins } = await screenerRequest('run', {});
@@ -4760,6 +4826,8 @@
 		enabled.addEventListener('change', () => save({ enabled: enabled.checked }));
 		demo.addEventListener('change', () => save({ demoTrading: demo.checked }));
 		controls.append(field('스크리너 켜기', enabled), el('b', { text: '운용 방식' }), modes,
+			el('b', { text: '노출 배수 (레버리지)' }), exposures,
+			el('p', { class: 'hint', text: '자리가 다 찼을 때 자산 대비 총 노출입니다. 낮추면 진입 비중이 같은 비율로 줄고, 거래소 레버리지(격리)는 이 배수에 맞춰 정해집니다. 모의·실계좌 모두에 적용됩니다.' }),
 			el('b', { text: 'OKX' }),
 			el('section', { class: 'okx-card' }, serviceHeading('모의투자 키 (자동매매 연습용)', demoBadge),
 				keyForm, savedKey, field('모의 자동매매', demo), account,
@@ -4767,9 +4835,13 @@
 			el('section', { class: 'okx-card' }, serviceHeading('실계좌 · 읽기 전용 (알림에 금액 표시용)', readBadge),
 				el('p', { class: 'hint', text: '읽기 권한만 있는 키를 연결하면 잔고·포지션을 조회해 매수 알림에 금액(USDT)과 수량을 표시합니다.' }),
 				readForm, readStatus, el('div', { class: 'sync-row' }, disconnect)),
+			el('section', { class: 'okx-card' }, serviceHeading('실계좌 자동매매 (거래 키)', tradeBadge),
+				el('p', { class: 'hint', text: 'OKX에서 읽기와 거래 권한만 체크한 키를 연결하세요. 출금 권한이 있는 키는 저장하지 않아 앱은 송금·출금을 할 수 없습니다.' }),
+				tradeForm, tradeSaved, field('실계좌 자동매매', live), stopButtons, tradeLimits,
+				el('p', { class: 'hint', text: '이미 연 포지션의 손절·청산은 그 포지션을 연 계좌에서 계속합니다.' })),
 			el('div', { class: 'sync-row' }, run));
 		box.append(el('p', { class: 'title', text: '주식·코인 스크리너' }),
-			el('p', { class: 'hint', text: '이 PC에서 ChartDesk가 켜져 있는 동안 미국장 마감 5분 뒤와 코인 4시간봉 마감마다 신호를 확인하고, 1분마다 코인 가격을 감시해 텔레그램·디스코드·윈도우로 알립니다. 실계좌 주문은 하지 않습니다.' }),
+			el('p', { class: 'hint', text: '이 PC에서 ChartDesk가 켜져 있는 동안 미국장 마감 5분 뒤와 코인 4시간봉 마감마다 신호를 확인하고, 1분마다 코인 가격을 감시해 텔레그램·디스코드·윈도우로 알립니다. 실계좌 자동매매를 켜면 OKX 실계좌로 주문합니다(출금 권한 없는 키만). 스크리너를 켜 두면 Windows 로그인 때 트레이로 자동 시작합니다.' }),
 			controls, message, results, book);
 		Promise.resolve(screenerPending).catch(() => {}).then(loadStatus).catch(error => {
 			box.hidden = false;

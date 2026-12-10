@@ -278,3 +278,127 @@ test('실계좌 자산을 알면 진입 금액·수량과 내 계좌를 적고, 
 	assert.match(formatReport({ ...args, account }), /💰 살 때: 지정가 319\.00[^\n]*\n💵 넣을 금액: 1,000 USDT \(총자산 10,000의 10%\) · 수량 ≈ 3\.13 AAPL\n📈 팔 때/);
 	assert.doesNotMatch(formatReport({ ...args, account: { equity: 0, available: 0, positions: [] } }), /💵/);
 });
+
+// ---------- 실계좌 자동매매 ----------
+// OKX 흉내: 주소별로 답하고, 보낸 요청을 남긴다.
+function fakeOkx(t, { perm = 'read_only,trade', equity = 1000, realized = [], orders = [] } = {}) {
+	const calls = [];
+	t.mock.method(globalThis, 'fetch', async (url, init = {}) => {
+		const u = new URL(url), path = u.pathname;
+		calls.push({ path, query: u.search, method: init.method ?? 'GET', headers: init.headers ?? {}, body: init.body ? JSON.parse(init.body) : null });
+		const data = path.endsWith('/account/config') ? [{ perm, uid: '11112222', ip: '', posMode: 'net_mode' }]
+			: path.endsWith('/account/balance') ? [{ totalEq: String(equity) }]
+			: path.endsWith('/positions-history') ? realized.map((pnl) => ({ realizedPnl: String(pnl), uTime: String(Date.now()) }))
+			: path.endsWith('/public/instruments') ? [{ instId: u.searchParams.get('instId'), ctVal: '1', lotSz: '0.01', minSz: '0.01', tickSz: '0.01', lever: '20' }]
+			: path.endsWith('/orders-history') ? orders
+			: path.endsWith('/trade/order') ? [{ ordId: 'o1' }]
+			: [];
+		return new Response(JSON.stringify({ code: '0', data }));
+	});
+	return calls;
+}
+const key = { key: 'k', secret: 's', passphrase: 'p' };
+
+test('모의 키 요청에는 항상 모의투자 머리말이 붙고, 실계좌 거래 키에만 빠진다', async (t) => {
+	const { demoAccount, liveCreds, demoCreds } = await import('../screener.mjs');
+	const calls = fakeOkx(t);
+	await demoAccount(key);
+	await demoAccount(demoCreds({ ...key, live: true })); // 저장된 값에 live가 섞여 있어도 모의는 모의
+	const demoCalls = calls.splice(0);
+	assert.ok(demoCalls.length && demoCalls.every((c) => c.headers['x-simulated-trading'] === '1'));
+	await demoAccount(liveCreds(key));
+	assert.ok(calls.length && calls.every((c) => c.headers['x-simulated-trading'] === undefined));
+});
+
+test('실계좌 거래 키는 거래 권한이 있고 출금 권한이 없을 때만 받는다', async (t) => {
+	const { checkTradeKey } = await import('../screener.mjs');
+	for (const [perm, ok] of [['read_only,trade', true], ['read_only,trade,withdraw', false], ['read_only', false]]) {
+		t.mock.restoreAll();
+		fakeOkx(t, { perm });
+		if (ok) assert.equal((await checkTradeKey(key)).perm, perm);
+		else await assert.rejects(checkTradeKey(key), perm.includes('withdraw') ? /출금 권한/ : /'거래' 권한/);
+	}
+});
+
+test('실계좌 주식 매수는 전략 비중대로 사고 추세 손절을 같이 걸며, 하루 손실 한도에 닿으면 사지 않는다', async (t) => {
+	const { desk, stockOrders, presetOf } = await import('../screener.mjs');
+	const config = { preset: 'balanced', liveTrading: true, okxTrade: key, demoTrading: true, okx: key };
+	const entry = () => ({ sym: 'PLTR', kind: 'trend', price: 100, stopLine: 95, atr: 3 });
+	let calls = fakeOkx(t, { equity: 1000 });
+	let e = entry();
+	await stockOrders(desk(config, presetOf(config)), { exits: [], entries: [e], prices: { PLTR: 100 } });
+	const order = calls.find((c) => c.path.endsWith('/trade/order'));
+	assert.equal(order.headers['x-simulated-trading'], undefined); // 실계좌가 모의보다 먼저
+	assert.equal(order.body.sz, '1.00'); // 자산 1000의 10% = 100 USDT
+	assert.equal(calls.find((c) => c.path.endsWith('/set-leverage')).body.lever, '4'); // 노출 3.2배 → 4배라 자리가 다 차도 증거금 80%
+	assert.equal(order.body.attachAlgoOrds[0].slTriggerPx, '93.10'); // 50일선 95 −2%
+	assert.equal(e.demo.acct, 'live');
+	assert.equal(e.demo.stop, 95 * 0.98);
+	assert.ok(!calls.some((c) => /withdraw|transfer/.test(c.path)));
+
+	t.mock.restoreAll();
+	calls = fakeOkx(t, { equity: 1000, realized: [-60, -45] }); // 자산의 10%(100 USDT)를 넘게 잃음
+	e = entry();
+	await stockOrders(desk(config, presetOf(config)), { exits: [], entries: [e], prices: { PLTR: 100 } });
+	assert.ok(!calls.some((c) => c.path.endsWith('/trade/order')));
+	assert.equal(e.demo, undefined);
+});
+
+test('IBS 매수는 거래소 레버리지를 2배까지만 쓰고, 같은 종목을 IBS로 들고 있으면 추세 매수도 2배', async (t) => {
+	const { desk, stockOrders, presetOf } = await import('../screener.mjs');
+	const config = { preset: 'balanced', liveTrading: true, okxTrade: key };
+	const levers = async (entries, keep = []) => {
+		t.mock.restoreAll();
+		const calls = fakeOkx(t, { equity: 1000 });
+		await stockOrders(desk(config, presetOf(config)), { exits: [], entries, keep, prices: { NVDA: 100, AMD: 100 } });
+		return calls.filter((c) => c.path.endsWith('/set-leverage')).map((c) => c.body.lever);
+	};
+	assert.deepEqual(await levers([{ sym: 'NVDA', kind: 'ibs', price: 100, target: 101, atr: 3 }, { sym: 'AMD', kind: 'trend', price: 100, stopLine: 95, atr: 3 }]), ['2', '4']);
+	assert.deepEqual(await levers([{ sym: 'NVDA', kind: 'trend', price: 100, stopLine: 95, atr: 3 }], [{ sym: 'NVDA', kind: 'ibs', demo: { acct: 'live', sz: '1' } }]), ['2']);
+});
+
+test('노출 배수를 1배로 하면 진입 비중이 1/3.2로 줄고 레버리지 1배로 주문한다', async (t) => {
+	const { desk, stockOrders, presetOf } = await import('../screener.mjs');
+	const config = { preset: 'balanced', exposure: 1, liveTrading: true, okxTrade: key };
+	assert.ok(Math.abs(presetOf(config).coin.size - 0.09375) < 1e-12);
+	const calls = fakeOkx(t, { equity: 1000 });
+	await stockOrders(desk(config, presetOf(config)), { exits: [], entries: [{ sym: 'PLTR', kind: 'trend', price: 100, stopLine: 95, atr: 3 }], prices: { PLTR: 100 } });
+	assert.equal(calls.find((c) => c.path.endsWith('/trade/order')).body.sz, '0.31'); // 1000 × 10% / 3.2 = 31.25 USDT
+	assert.equal(calls.find((c) => c.path.endsWith('/set-leverage')).body.lever, '1');
+});
+
+test('50일선이 오르면 주식 손절을 새로 걸고 예전 손절을 지운다', async (t) => {
+	const { desk, stockOrders, PRESETS } = await import('../screener.mjs');
+	const calls = fakeOkx(t);
+	const p = { sym: 'PLTR', kind: 'trend', demo: { sz: '0.30', tag: 'cdabc', acct: 'live', stop: 93.1 } };
+	await stockOrders(desk({ okxTrade: key }, PRESETS.balanced), { exits: [], entries: [], keep: [p], stopLines: { PLTR: 100 } });
+	const algo = calls.find((c) => c.path.endsWith('/order-algo'));
+	assert.equal(algo.body.slTriggerPx, '98.00');
+	assert.equal(algo.body.reduceOnly, true);
+	assert.equal(p.demo.stop, 98);
+	// 50일선이 그대로면 다시 걸지 않는다
+	calls.length = 0;
+	await stockOrders(desk({ okxTrade: key }, PRESETS.balanced), { exits: [], entries: [], keep: [p], stopLines: { PLTR: 100 } });
+	assert.ok(!calls.some((c) => c.path.endsWith('/order-algo')));
+});
+
+test('체결 알림은 진입·손절·익절·신호 청산을 구분하고 수수료를 뺀 손익을 적는다', async (t) => {
+	const { fillLine, newFills } = await import('../screener.mjs');
+	fakeOkx(t);
+	const base = { instId: 'PLTR-USDT-SWAP', accFillSz: '0.3', ordId: 'a' };
+	assert.match((await fillLine({ ...base, side: 'buy', avgPx: '100', pnl: '0', fee: '-0.015', reduceOnly: 'false' })).line, /🟢 매수\(롱\) 체결 · PLTR 0\.3 @ 100\.00 \(30\.00 USDT\)/);
+	assert.match((await fillLine({ ...base, side: 'sell', avgPx: '93', pnl: '-2.1', fee: '-0.01', reduceOnly: 'true', algoId: '9' })).line, /🛑 손절 체결 · PLTR 0\.3 @ 93\.00 · -2\.11 USDT \(-7\.0%\)/);
+	assert.match((await fillLine({ ...base, side: 'sell', avgPx: '110', pnl: '3', fee: '-0.02', reduceOnly: 'true', algoClOrdId: 'cdx' })).line, /💰 익절 체결 .* \+2\.98 USDT \(\+10\.0%\)/);
+	assert.match((await fillLine({ ...base, side: 'sell', avgPx: '105', pnl: '1.5', fee: '-0.02', reduceOnly: 'true', clOrdId: 'cdxyzc' })).line, /💰 신호 청산 체결/);
+
+	// 처음엔 지금부터 세고, 그 뒤 새 체결만(스크리너 종목만) 한 번씩 알린다.
+	const first = await newFills(key, undefined, 1000);
+	assert.deepEqual(first.lines, []);
+	t.mock.restoreAll();
+	const now = Date.now();
+	fakeOkx(t, { orders: [{ ...base, side: 'buy', avgPx: '100', pnl: '0', fee: '-0.015', reduceOnly: 'false', uTime: String(now) }, { ...base, ordId: 'z', instId: 'PEPE-USDT-SWAP', side: 'buy', avgPx: '1', uTime: String(now) }] });
+	const second = await newFills(key, { since: now - 1000, seen: [], total: 0 });
+	assert.equal(second.lines.length, 1);
+	const third = await newFills(key, second.mark);
+	assert.equal(third.lines.length, 0);
+});

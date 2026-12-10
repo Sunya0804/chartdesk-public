@@ -3,11 +3,11 @@ import { createServer } from "node:http";
 import { spawn } from "node:child_process";
 import { randomBytes } from "node:crypto";
 import { existsSync } from "node:fs";
-import { mkdir, readFile, rm, writeFile } from "node:fs/promises";
+import { appendFile, mkdir, readFile, rm, writeFile } from "node:fs/promises";
 import { homedir, tmpdir } from "node:os";
 import { delimiter, dirname, extname, join, normalize, resolve, sep } from "node:path";
 import { fileURLToPath } from "node:url";
-import { checkReadKey, createScreener, demoAccount, PRESETS, readAccountStatus, SECTORS, STRATEGIES } from "./screener.mjs";
+import { checkReadKey, checkTradeKey, createScreener, demoAccount, EXPOSURES, LIVE_LIMITS, PRESETS, readAccountStatus, SECTORS, STRATEGIES } from "./screener.mjs";
 
 const home = fileURLToPath(new URL(".", import.meta.url));
 const root = join(home, "public");
@@ -630,7 +630,7 @@ async function deliverPhoto(channel, notify, { png, caption }) {
   if (!upstream.ok) throw new Error(await upstreamError(upstream));
 }
 
-/** 설정된 곳마다 보내고 결과를 { telegram: 'ok' | 'off' | 오류 문장, discord: … }로 돌려준다. photos: [{ png, caption }]는 글 뒤에 사진으로. */
+/** 설정된 곳마다 보내고 결과를 { telegram: 'ok' | 'off' | 오류 문장, discord: … }로 돌려준다. photos: [{ png, caption }](또는 그 Promise)는 글 뒤에 사진으로. */
 async function broadcast(notify, title, body, photos = []) {
   const full = `${title ? `${title}\n` : ""}${body}`;
   const status = notifyStatus(notify);
@@ -644,7 +644,7 @@ async function broadcast(notify, title, body, photos = []) {
       // 매수 건마다 여러 줄이라 길어진다. 텔레그램은 4096자, 디스코드는 2000자까지 받는다.
       await deliver(channel, notify, full.slice(0, channel === "telegram" ? 4000 : 1900));
       // 사진이 안 가도 글은 이미 갔으니 성공으로 두고 이유만 덧붙인다.
-      for (const photo of photos) await deliverPhoto(channel, notify, photo).catch((error) => console.error("사진 전송:", error?.message ?? error));
+      for (const photo of await photos) await deliverPhoto(channel, notify, photo).catch((error) => console.error("사진 전송:", error?.message ?? error));
       result[channel] = "ok";
     } catch (error) {
       result[channel] = String(error?.message ?? error);
@@ -781,11 +781,34 @@ const screener = createScreener({
   settings: async () => screenerOf(await readKeys()),
   loadState: loadScreenerState,
   saveState: (state) => writeFile(stateFile(), JSON.stringify(state, null, 2)),
-  broadcast: async (title, body, photos) => broadcast(notifyOf(await readKeys()), title, body, photos),
+  broadcast: (title, body, photos) => screenerBroadcast(title, body, photos),
   notifyLocal: (title, body) => notifyLocal?.(title, body),
   // 데스크톱 앱에서만 SVG를 PNG로 바꿀 수 있다. 브라우저용 node 실행에서는 사진 없이 글만 보낸다.
   renderImage: (svg) => (renderImage ? renderImage(svg) : Promise.reject(new Error("그림 변환기가 없습니다"))),
 });
+
+async function screenerBroadcast(title, body, photos = []) {
+  const notify = notifyOf(await readKeys());
+  // 네트워크가 잠깐 끊겨 아무 데도 못 갔으면 10초, 60초 뒤 다시 보낸다. 한 곳이라도 갔으면 중복을 피하려고 그만둔다.
+  let result;
+  for (const wait of [0, 10_000, 60_000]) {
+    if (wait) await new Promise((done) => setTimeout(done, wait));
+    result = await broadcast(notify, title, body, photos);
+    const states = Object.values(result);
+    if (states.includes("ok") || states.every((s) => s === "off")) break;
+  }
+  // 보낸 결과를 남겨서 알림이 왜 안 왔는지 나중에 확인할 수 있게 한다.
+  await appendFile(join(dirname(keyFile), "notify-log.txt"), `${new Date().toISOString()} ${title} ${JSON.stringify(result)}\n`).catch(() => {});
+  return result;
+}
+
+/** 실계좌 자동매매를 켜고 끌 때 텔레그램·디스코드로 알린다. */
+function announceLive(on, lines = []) {
+  const body = on
+    ? `▶ 실계좌 자동매매 켬\n새 신호부터 OKX 실계좌로 전략 비중대로 주문합니다. 안전장치: 1회 최대 자산의 ${LIVE_LIMITS.maxEntry * 100}%, 하루 확정 손실이 자산의 ${LIVE_LIMITS.dailyLoss * 100}%면 그날 새 진입을 멈춥니다.\n키 권한은 읽기+거래뿐이라 출금·이체는 할 수 없습니다.`
+    : ["■ 실계좌 자동매매 멈춤", "새 진입을 하지 않습니다. 거래소에 걸어 둔 손절·익절은 그대로 둡니다.", ...lines].join("\n");
+  return screenerBroadcast("ChartDesk 실계좌", body);
+}
 
 async function screenerStatus(config) {
   const state = await loadScreenerState();
@@ -798,6 +821,11 @@ async function screenerStatus(config) {
     demoTrading: Boolean(config.demoTrading),
     okx: { connected: Boolean(config.okx?.key && config.okx?.secret && config.okx?.passphrase), hint: hint(config.okx?.key) },
     okxRead: { connected: Boolean(config.okxRead?.key) },
+    liveTrading: Boolean(config.liveTrading),
+    okxTrade: { connected: Boolean(config.okxTrade?.key), hint: hint(config.okxTrade?.key) },
+    liveLimits: LIVE_LIMITS,
+    exposure: typeof config.exposure === "number" ? config.exposure : "full",
+    exposures: EXPOSURES,
     lastDay: state.lastDay ?? null,
     lastRun: state.lastRun ?? null,
     positions: state.positions ?? [],
@@ -835,6 +863,14 @@ async function handleScreener(req, res, url) {
       config.preset = body.preset;
     }
     if (typeof body.demoTrading === "boolean") config.demoTrading = body.demoTrading;
+    if ("exposure" in body) {
+      if (!EXPOSURES.some((e) => e.value === body.exposure)) {
+        sendJson(res, 400, { error: "없는 노출 배수입니다" });
+        return;
+      }
+      if (body.exposure === "full") delete config.exposure;
+      else config.exposure = body.exposure;
+    }
     if (body.okx === null) {
       delete config.okx;
       config.demoTrading = false;
@@ -854,10 +890,45 @@ async function handleScreener(req, res, url) {
       config.okx = okx;
     }
     if (config.demoTrading && !config.okx) config.demoTrading = false;
+    // 실계좌 거래 키: 읽기+거래 권한만 받는다(출금 권한이 있으면 거절). okxTrade: null이면 지우고 실계좌 자동매매도 끈다.
+    const wasLive = Boolean(config.liveTrading);
+    if (body.okxTrade === null) {
+      delete config.okxTrade;
+      config.liveTrading = false;
+    } else if (body.okxTrade && typeof body.okxTrade === "object") {
+      const creds = Object.fromEntries(["key", "secret", "passphrase"].map((name) => [name, typeof body.okxTrade[name] === "string" ? body.okxTrade[name].trim() : ""]));
+      if (!creds.key || !creds.secret || !creds.passphrase || Object.values(creds).some((v) => v.length > 200)) {
+        sendJson(res, 400, { error: "API 키, 시크릿, 암호를 모두 넣으세요" });
+        return;
+      }
+      try {
+        await checkTradeKey(creds);
+      } catch (error) {
+        sendJson(res, 400, { error: `OKX 거래 키 확인 실패: ${error.message}` });
+        return;
+      }
+      config.okxTrade = creds;
+    }
+    if (typeof body.liveTrading === "boolean") config.liveTrading = body.liveTrading;
+    if (config.liveTrading && !config.okxTrade) config.liveTrading = false;
     keys.screener = config;
     await writeFile(keyFile, JSON.stringify(keys, null, 2), { mode: 0o600 });
     if (Boolean(config.enabled) !== wasEnabled) screener.announce(Boolean(config.enabled), config.enabled ? "설정에서 켬" : "설정에서 끔").catch(() => {});
+    if (Boolean(config.liveTrading) !== wasLive) announceLive(Boolean(config.liveTrading)).catch(() => {});
     sendJson(res, 200, await screenerStatus(config));
+    return;
+  }
+
+  // 실계좌 자동매매 멈춤. closeAll이면 실계좌로 연 우리 포지션을 시장가로 정리하고 대기 지정가를 지운다(손으로 연 포지션은 건드리지 않는다).
+  if (route === "POST /api/screener/live/stop") {
+    const body = await readBody(req, 1_000).catch(() => ({}));
+    const wasLive = Boolean(config.liveTrading);
+    config.liveTrading = false;
+    keys.screener = config;
+    await writeFile(keyFile, JSON.stringify(keys, null, 2), { mode: 0o600 });
+    const lines = await screener.stopLive({ closeAll: body?.closeAll === true });
+    if (wasLive || lines.length) await announceLive(false, lines).catch(() => {});
+    sendJson(res, 200, { ...(await screenerStatus(config)), lines });
     return;
   }
 

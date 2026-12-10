@@ -24,9 +24,15 @@ const keyForm = card => find(card, n => n.className === 'sync-row screener-keys'
 const input = (box, label) => find(box, node => node['aria-label'] === label);
 const toggle = (box, label) => find(box, node => node.tag === 'label' && node.children[0].textContent === label).children[1];
 
-function setup({ platform, native, missing, connected = false, readAccount = { connected: false }, confirm = () => true } = {}) {
+function setup({ platform, native, missing, connected = false, tradeConnected = false, liveTrading = false, readAccount = { connected: false }, confirm = () => true } = {}) {
 	const calls = [];
 	const state = {
+		okxTrade: { connected: tradeConnected, hint: tradeConnected ? '…7788' : '' }, liveTrading, liveLimits: { maxEntry: 0.35, dailyLoss: 0.1 },
+		exposure: 'full', exposures: [
+			{ value: 'full', name: '원 전략 그대로', note: '추천은 3.2배 · 백테스트 연 62% · 최대 낙폭 −33%' },
+			{ value: 2, name: '2배', note: '자산의 2배 노출' },
+			{ value: 1, name: '1배 (레버리지 없음)', note: '자산의 1배 노출' },
+		],
 		okxRead: { connected: readAccount.connected }, enabled: false, preset: 'balanced', presets: {
 			balanced: { name: '추천(주식 40·코인 60)', size: 0.1, max: 8, coin: { size: 0.3, max: 8 }, note: '백테스트(2020-06~2026-12, 매일 평가) 연 62%, 최대 낙폭 −32%. 추천 방식의 서버 안내' },
 			basic: { name: '기본', size: 0.25, max: 8, note: '기본 방식의 서버 안내' },
@@ -57,7 +63,15 @@ function setup({ platform, native, missing, connected = false, readAccount = { c
 						state.okx = { connected: !!body.okx, hint: body.okx ? '…5678' : '' };
 						if (!body.okx) state.demoTrading = false;
 					}
+					else if ('okxTrade' in body) {
+						state.okxTrade = { connected: !!body.okxTrade, hint: body.okxTrade ? '…7788' : '' };
+						if (!body.okxTrade) state.liveTrading = false;
+					}
 					else Object.assign(state, body);
+					break;
+				case 'live/stop':
+					state.liveTrading = false;
+					result = { ...state, lines: ['자동매매 중지', body.closeAll ? '포지션 정리' : '포지션 유지'] };
 					break;
 				case 'run':
 					result = app.result;
@@ -110,6 +124,25 @@ test('운용 방식마다 서버의 진입 비율, 자리 수, 최대 노출과 
 	}
 	assert.equal(all(box, n => n.textContent.includes('−54%')).length, 0);
 	named(box, '코인은 ICT 롱(20종)과 ㄴ자(8종)만 자동매매하고, 과매도·꼬리·ICT 숏은 참고 알림만 보냅니다.');
+});
+
+test('노출 배수 세 가지 중 원 전략이 선택되어 있고 1배를 고르면 숫자로 저장한다', async () => {
+	const { box, calls, state } = setup();
+	await tick();
+	const group = input(box, '노출 배수 (레버리지)');
+	const radios = all(group, n => n.type === 'radio' && n.name === 'screener-exposure');
+	assert.deepEqual(radios.map(r => r.value), ['full', '2', '1']);
+	assert.deepEqual(radios.map(r => r.checked), [true, false, false]);
+	for (const { name, note } of state.exposures) {
+		assert.equal(named(group, name).tag, 'b');
+		assert.equal(named(group, note).tag, 'small');
+	}
+	await radios[2].emit('change');
+	const { route, options, body } = calls.at(-1);
+	assert.equal(route, 'config');
+	assert.equal(options.method, 'POST');
+	assert.deepEqual(body, { exposure: 1 });
+	assert.deepEqual(radios.map(r => r.checked), [false, false, true]);
 });
 
 test('부분 설정 저장, OKX 키 연결·삭제와 모의 자동매매 활성 조건', async () => {
@@ -276,4 +309,91 @@ test('연결을 끊은 뒤에 도착한 계좌 조회 결과는 표시하지 않
 	named(okxCard(app.box, '실계좌'), '미연결');
 	assert.equal(named(okxCard(app.box, '실계좌'), '연결 끊기').hidden, true);
 	assert.equal(all(app.box, n => n.textContent.includes('UID …7766')).length, 0);
+});
+
+test('실계좌 거래 키 세 칸을 검증하고 연결 후 입력값을 지운다', async () => {
+	const { box, calls } = setup();
+	await tick();
+	const card = okxCard(box, '실계좌 자동매매');
+	const fields = ['API 키', '시크릿', '암호 (Passphrase)'].map(label => input(card, `실계좌 거래 ${ label }`));
+	const connect = named(card, '연결');
+	const live = toggle(card, '실계좌 자동매매');
+	assert.equal(live.disabled, true);
+	const values = [' key ', 'secret', '   '];
+	fields.forEach((field, i) => { field.value = values[i]; });
+	await connect.emit('click');
+	named(box, '실계좌 거래 키 세 칸을 모두 넣으세요.');
+	assert.deepEqual(calls.map(c => c.route), ['status']);
+	fields[2].value = 'pass';
+	await connect.emit('click');
+	assert.equal(calls.at(-1).route, 'config');
+	assert.deepEqual(calls.at(-1).body, { okxTrade: { key: 'key', secret: 'secret', passphrase: 'pass' } });
+	assert.ok(fields.every(field => field.value === ''));
+	assert.equal(keyForm(card).hidden, true);
+	assert.equal(live.disabled, false);
+	named(card, '…7788');
+});
+
+test('실계좌 자동매매는 한도 확인 후 켜고 확인 없이 끈다', async () => {
+	let approved = false;
+	const prompts = [];
+	const { box, calls } = setup({ tradeConnected: true, confirm: prompt => { prompts.push(prompt); return approved; } });
+	await tick();
+	named(okxCard(box, '실계좌 자동매매'), '켜면 새 신호부터 모의 대신 실계좌로, 운용 방식의 비중 그대로 주문합니다. 안전장치: 1회 최대 자산의 35%, 하루 확정 손실이 자산의 10%면 그날 새 진입을 멈춥니다.');
+	const live = toggle(box, '실계좌 자동매매');
+	live.checked = true;
+	await live.emit('change');
+	assert.equal(live.checked, false);
+	assert.deepEqual(calls.map(c => c.route), ['status']);
+	approved = true;
+	live.checked = true;
+	await live.emit('change');
+	assert.equal(live.checked, true);
+	live.checked = false;
+	await live.emit('change');
+	const prompt = 'OKX 실계좌로 실제 주문을 넣습니다.\n운용 방식 비중 그대로 주문하고, 1회 최대 자산의 35%, 하루 확정 손실이 자산의 10%면 그날 새 진입을 멈춥니다.\n켤까요?';
+	assert.deepEqual(prompts, [prompt, prompt]);
+	assert.deepEqual(calls.filter(c => c.route === 'config').map(c => c.body), [{ liveTrading: true }, { liveTrading: false }]);
+});
+
+test('실계좌 거래 키 연결 끊기는 확인 후 키를 지우고 자동매매를 끈다', async () => {
+	let approved = false;
+	const { box, calls } = setup({ tradeConnected: true, liveTrading: true, confirm: () => approved });
+	await tick();
+	const card = okxCard(box, '실계좌 자동매매');
+	const disconnect = named(card, '연결 끊기');
+	await disconnect.emit('click');
+	assert.deepEqual(calls.map(c => c.route), ['status']);
+	approved = true;
+	await disconnect.emit('click');
+	assert.equal(calls.at(-1).route, 'config');
+	assert.deepEqual(calls.at(-1).body, { okxTrade: null });
+	assert.equal(keyForm(card).hidden, false);
+	assert.equal(toggle(card, '실계좌 자동매매').checked, false);
+	assert.equal(toggle(card, '실계좌 자동매매').disabled, true);
+});
+
+test('실계좌 멈춤과 포지션 정리는 선택한 주문 결과를 줄마다 표시한다', async () => {
+	for (const closeAll of [false, true]) {
+		let approved = false;
+		const { box, calls } = setup({ tradeConnected: true, liveTrading: true, confirm: () => approved });
+		await tick();
+		const card = okxCard(box, '실계좌 자동매매');
+		const stop = named(card, closeAll ? '멈추고 실계좌 포지션 정리' : '자동매매 멈춤');
+		const row = find(card, n => n.children.includes(stop));
+		assert.equal(row.hidden, false);
+		if (closeAll) {
+			await stop.emit('click');
+			assert.deepEqual(calls.map(c => c.route), ['status']);
+			approved = true;
+		}
+		await stop.emit('click');
+		const call = calls.at(-1);
+		assert.equal(call.route, 'live/stop');
+		assert.equal(call.options.method, 'POST');
+		assert.deepEqual(call.body, { closeAll });
+		assert.equal(named(box, '자동매매 중지\n' + (closeAll ? '포지션 정리' : '포지션 유지')).role, 'status');
+		assert.equal(toggle(card, '실계좌 자동매매').checked, false);
+		assert.equal(row.hidden, true);
+	}
 });

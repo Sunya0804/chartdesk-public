@@ -26,12 +26,18 @@ async function render(BrowserWindow, svg, timeoutMs) {
     view.webContents.on("paint", onPaint);
   });
   try {
-    await view.loadURL(`data:image/svg+xml;base64,${Buffer.from(svg).toString("base64")}`);
+    // loadURL이 안 끝나는 경우도 같은 시간 제한으로 끊는다. 안 그러면 알림 전체가 멈춘다.
+    await Promise.race([view.loadURL(`data:image/svg+xml;base64,${Buffer.from(svg).toString("base64")}`), frame]);
     loaded = true;
     view.webContents.invalidate();
     return (await frame).toPNG();
+  } catch (error) {
+    // 멈춘 창은 버리고 다음 그림에서 새로 만든다.
+    if (!view.isDestroyed()) view.destroy();
+    window = null;
+    throw error;
   } finally {
-    view.webContents.off("paint", onPaint);
+    if (!view.isDestroyed()) view.webContents.off("paint", onPaint);
   }
 }
 

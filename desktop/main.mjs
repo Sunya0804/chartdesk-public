@@ -2,7 +2,7 @@
 // 새 버전은 GitHub Releases(Sunya0804/chartdesk-public)에서 받는다.
 import { app, BrowserWindow, dialog, ipcMain, Menu, Notification, session, shell, Tray } from "electron";
 import electronUpdater from "electron-updater";
-import { appendFile } from "node:fs/promises";
+import { appendFile, readFile } from "node:fs/promises";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { svgToPng } from "./svg-to-png.mjs";
@@ -24,6 +24,8 @@ let toldAboutTray = false;
 let announceStop = null;
 let updating = false;
 let sessionEnding = false;
+// Windows 로그인 때 자동으로 켜진 경우(--hidden): 창을 띄우지 않고 트레이에서 스크리너만 돌린다.
+const startHidden = process.argv.includes("--hidden");
 
 const log = (text) => appendFile(join(app.getPath("userData"), "update.log"), `${new Date().toISOString()} ${text}\n`).catch(() => {});
 
@@ -45,6 +47,7 @@ function openWindow() {
     minWidth: 900,
     minHeight: 600,
     title: "ChartDesk",
+    show: !startHidden,
     backgroundColor: "#0b0e14",
     icon: join(here, "icon.png"),
     webPreferences: {
@@ -95,9 +98,24 @@ async function hasActiveAlerts() {
   }
 }
 
-/** 창을 닫을 때: 켜진 알림이 있으면 트레이로 숨기고, 없으면 끈다. */
+/** 주식선물 스크리너가 켜져 있는지(키 파일). 스크리너는 이 프로세스의 서버에서 돌아 앱을 끄면 멈춘다. */
+async function screenerEnabled() {
+  try {
+    return Boolean(JSON.parse(await readFile(join(app.getPath("userData"), "ai-keys.json"), "utf8")).screener?.enabled);
+  } catch {
+    return false;
+  }
+}
+
+/** 스크리너가 켜져 있으면 Windows 로그인 때 트레이로 자동 시작한다. 끄면 자동 시작도 뺀다. 개발 실행에서는 건드리지 않는다. */
+async function syncLoginItem() {
+  if (app.isPackaged) app.setLoginItemSettings({ openAtLogin: await screenerEnabled(), args: ["--hidden"] });
+}
+
+/** 창을 닫을 때: 켜진 알림이 있거나 스크리너가 켜져 있으면 트레이로 숨기고, 없으면 끈다. */
 async function hideOrQuit() {
-  if (!(await hasActiveAlerts())) {
+  syncLoginItem();
+  if (!(await hasActiveAlerts()) && !(await screenerEnabled())) {
     quit();
     return;
   }
@@ -107,7 +125,7 @@ async function hideOrQuit() {
     toldAboutTray = true;
     new Notification({
       title: "ChartDesk가 트레이에서 알림을 확인합니다",
-      body: "켜 둔 알림이 있어 창만 닫았습니다. 완전히 끄려면 작업 표시줄의 ChartDesk 아이콘 → 종료를 누르세요.",
+      body: "켜 둔 알림이나 스크리너·자동매매가 있어 창만 닫았습니다. 완전히 끄려면 작업 표시줄의 ChartDesk 아이콘 → 종료를 누르세요.",
     }).show();
   }
 }
@@ -240,6 +258,8 @@ if (!app.requestSingleInstanceLock()) {
     // Windows의 "자동으로 설정 검색"(WPAD)을 기다리느라 첫 화면이 20초쯤 비어 있던 것을 막는다.
     await session.defaultSession.setProxy({ mode: "direct" });
     openWindow();
+    if (startHidden) showTray();
+    syncLoginItem();
     if (app.isPackaged) watchUpdates();
     else updateStatus = "개발 실행이라 업데이트를 확인하지 않습니다";
   });

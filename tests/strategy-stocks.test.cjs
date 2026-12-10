@@ -125,3 +125,61 @@ test('일봉 이외 주기에서만 차트 하단에 백테스트 주의를 그�
 		assert.deepEqual(labels, interval === '1d' ? [] : ['백테스트는 일봉 기준']);
 	}
 });
+
+test('동시 진입의 저가 앵커와 전략별 청산·보유 구간을 분리한다', () => {
+	const { out, marks, segs } = calc('stratSemi', fixture().slice(0, 203));
+	assert.deepEqual(Array.from(marks, m => [m.anchor, m.label]), [[101, '매수 IBS'], [101, '매수 추세'], [111, '매도']]);
+	assert.deepEqual(Array.from(out.$draw.trades, t => [t.strategy, t.from, t.to, t.entry, t.endPrice, t.open]), [
+		['IBS', 200, 202, 102, 105, false], ['추세', 200, 202, 102, 105, true],
+	]);
+	assert.deepEqual(Array.from(segs).filter(s => s.text).map(s => [s.b, s.text]), [[202, 'SMA50 손절선']]);
+});
+
+function renderStrategy(data, spacing, origin = 200) {
+	const pills = [], triangles = [], boxes = [];
+	let pill;
+	const canvas = {
+		save() {}, restore() {}, beginPath() {}, moveTo() {}, lineTo() {}, fill() {}, stroke() {}, setLineDash() {},
+		closePath() { triangles.push(true); }, fillRect(...rect) { boxes.push(rect); },
+		measureText: text => ({ width: text.length * 7 }),
+		roundRect(...rect) { pill = rect; },
+		fillText(text) { if (pill) pills.push({ text, x: pill[0], width: pill[2], y: pill[1] }); pill = null; },
+	};
+	IND.byId.get('stratSemi').draw(canvas, {
+		width: 330, height: 500, formatPrice: p => p.toFixed(2), barX: i => origin + (i - 200) * spacing, priceY: p => 400 - (p - 95) * 15,
+	}, data);
+	return { pills, triangles, boxes };
+}
+
+test('좁은 봉에서도 최근 거래와 보유 중 기준선은 알약으로 표시한다', () => {
+	const bars = fixture();
+	for (const [end, expected] of [
+		[201, ['매수 추세 102.00', '보유 중 매수가 102.00 · +0.0%', '매도 기준 112.00', 'SMA50 손절선 100.04']],
+		[204, ['매수 추세 102.00', '매도 96.00 -5.9%']],
+	]) {
+		const data = calc('stratSemi', bars.slice(0, end)).out.$draw;
+		const { pills, triangles, boxes } = renderStrategy(data, 11);
+		assert.deepEqual(pills.map(p => p.text).sort(), expected.sort());
+		assert.equal(triangles.length, data.marks.length);
+		assert.equal(boxes.length, data.trades.length);
+	}
+});
+
+test('12px에서는 최근 라벨이 첫 자리를 차지하고 세 번째 겹친 라벨은 삼각형만 남긴다', () => {
+	const data = calc('stratSemi', fixture()).out.$draw;
+	const entry = data.marks[0], latest = data.marks[1];
+	const marks = [entry, { ...entry, label: '세 번째' }, latest];
+	const { pills, triangles } = renderStrategy({ ...data, marks, segs: [] }, 12);
+	assert.deepEqual(pills.map(p => p.text), ['매수 추세 102.00', '매수 IBS 102.00']);
+	assert.equal(pills[1].y - pills[0].y, 21);
+	assert.equal(triangles.length, 3);
+});
+
+test('330px 화면 양끝에서도 가격 라벨 전체가 보인다', () => {
+	const data = calc('stratGrowth', fixture().slice(0, 201)).out.$draw;
+	for (const origin of [0, 330]) {
+		const { pills } = renderStrategy(data, 11, origin);
+		assert.equal(pills.length, 3);
+		assert.ok(pills.every(p => p.x >= 0 && p.x + p.width <= 330));
+	}
+});
