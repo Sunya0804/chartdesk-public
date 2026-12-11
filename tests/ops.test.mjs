@@ -120,7 +120,7 @@ test('장중 감시: 주문이 걸린 포지션의 가격 도달은 알리지 �
 		pending: [{ sym: 'ETH', kind: 'ictLong', dir: 1, entry: 50, stop: 48, demo }],
 	};
 	const low = { time: 1, high: 99, low: 94, close: 96 };
-	const { alerts, adds } = watchCoins(book, { BTC: [low], XRP: [low], SOL: [{ time: 1, high: 104.5, low: 101, close: 104 }], ETH: [{ time: 1, high: 52, low: 49.9, close: 50 }] }, { pyramid: 2, free: 1 });
+	const { alerts, adds } = watchCoins(book, { BTC: [low], XRP: [low], SOL: [{ time: 1, high: 104.5, low: 101, close: 104 }], ETH: [{ time: 1, high: 52, low: 49.9, close: 50 }] }, { ladder: { n: 1, step: 2, move: false }, free: 1 });
 	assert.equal(alerts.length, 2);
 	assert.ok(alerts[0].startsWith('➕ 불타기 · SOL'));
 	assert.ok(alerts[1].startsWith('🛑 손절가 도달 · XRP')); // 신호만 있는 포지션은 그대로 알린다

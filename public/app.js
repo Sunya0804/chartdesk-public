@@ -4646,7 +4646,7 @@
 		const checks = state.checks;
 		if (!checks) return null;
 		const steps = [['① 텔레그램 연결', checks.telegram], ['② 거래 키', checks.tradeKey],
-			['③ 운용 방식·배수', state.preset != null && state.exposure != null], ['④ 스크리너 켜기', checks.screener], ['⑤ 실계좌 켜기', checks.live]];
+			['③ 자동매매 스타일·배수', state.preset != null && state.exposure != null], ['④ 스크리너 켜기', checks.screener], ['⑤ 실계좌 켜기', checks.live]];
 		const done = steps.filter(([, ok]) => ok).length;
 		const list = el('details', { class: 'screener-checklist' },
 			el('summary', { text: done === steps.length ? `처음 설정 완료 (${ done }/${ done })` : `처음 설정 ${ done }/${ steps.length }` }),
@@ -4682,7 +4682,7 @@
 		const ping = el('input', { type: 'url', placeholder: 'https://hc-ping.com/…', 'aria-label': 'PC 꺼짐 알림 주소', autocomplete: 'off', spellcheck: 'false' });
 		const enabled = el('input', { type: 'checkbox' });
 		const demo = el('input', { type: 'checkbox' });
-		const modes = el('div', { class: 'screener-modes', role: 'group', 'aria-label': '운용 방식' });
+		const modes = el('div', { class: 'screener-modes', role: 'group', 'aria-label': '자동매매 스타일' });
 		const radios = [];
 		const exposures = el('div', { class: 'screener-modes', role: 'group', 'aria-label': '노출 배수 (레버리지)' });
 		const exposureRadios = [];
@@ -4858,17 +4858,19 @@
 				const slots = coin
 					? `주식 진입 ${ percent(size) }%·최대 ${ max }개 / 코인 진입 ${ percent(coin.size) }%·최대 ${ coin.max }개`
 					: `진입 ${ percent(size) }% · 최대 ${ max }개 (주식·코인 공용 자리)`;
-				const exposure = size * max + (coin ? coin.size * coin.max : 0);
+				const exposure = Number.isFinite(preset.maxExposure) ? preset.maxExposure : size * max + (coin ? coin.size * coin.max : 0);
 				const radio = el('input', { type: 'radio', name: 'screener-preset', value: id });
 				radio.addEventListener('change', () => save({ preset: id }));
 				radios.push(radio);
 				const summary = coin ? `주식 ${ percent(size) }% · 코인 ${ percent(coin.size) }%` : `진입 ${ percent(size) }%`;
+				const steps = coin?.ladder?.n;
+				const ladder = steps >= 2 ? `불타기 ${ steps }단` : steps === 1 && '불타기';
 				const annual = preset.note?.match(/연\s+[−-]?\d+(?:\.\d+)?%/)?.[0];
 				const drawdown = preset.note?.match(/최대 낙폭\s+[−-]\d+(?:\.\d+)?%/)?.[0];
 				const warning = id === 'aggressive' ? ' · 권하지 않음' : '';
 				modes.append(el('div', { class: 'preset-card' },
 					el('label', {}, radio, el('span', {}, el('b', { text: preset.name }),
-						el('small', { class: warning ? 'down' : '', text: [summary, annual, drawdown].filter(Boolean).join(' · ') + warning }))),
+						el('small', { class: warning ? 'down' : '', text: [summary, preset.vix && 'VIX 확대', preset.hedge && '하락장 숏', ladder, annual, drawdown].filter(Boolean).join(' · ') + warning }))),
 					el('details', {}, el('summary', { text: '자세히' }),
 						el('small', { text: `${ slots } · 최대 노출 ${ percent(exposure) }%` }),
 						...(preset.note ? [el('small', { text: preset.note })] : []))));
@@ -4917,7 +4919,7 @@
 			breakerLine.textContent = breakerLine.hidden ? '' :
 				`${ Number.isFinite(breaker.equity) ? `자산 ${ formatPrice(breaker.equity, 2) } USDT · ` : '' }고점 대비 −${ percent(Math.abs(breaker.drawdown)) }% (한도 −${ percent(Math.abs(breaker.limit)) }%)`;
 			breakerAlert.hidden = !breaker?.tripped;
-			tradeLimits.textContent = `켜면 새 신호부터 모의 대신 실계좌로, 운용 방식의 비중 그대로 주문합니다. 안전장치: 1회 최대 자산의 ${ percent(maxEntry) }%, 하루 확정 손실이 자산의 ${ percent(dailyLoss) }%면 그날 새 진입을 멈춥니다.`;
+			tradeLimits.textContent = `켜면 새 신호부터 모의 대신 실계좌로, 자동매매 스타일의 비중 그대로 주문합니다. 안전장치: 1회 최대 자산의 ${ percent(maxEntry) }%, 하루 확정 손실이 자산의 ${ percent(dailyLoss) }%면 그날 새 진입을 멈춥니다.`;
 		}
 
 		async function loadAccount() {
@@ -5040,7 +5042,7 @@
 			}
 			const { maxEntry, dailyLoss } = state.liveLimits;
 			const silent = state.checks?.telegram === false ? '\n⚠ 알림이 연결돼 있지 않아 체결·경고를 못 받습니다.' : '';
-			if (!confirm(`OKX 실계좌로 실제 주문을 넣습니다.\n운용 방식 비중 그대로 주문하고, 1회 최대 자산의 ${ percent(maxEntry) }%, 하루 확정 손실이 자산의 ${ percent(dailyLoss) }%면 그날 새 진입을 멈춥니다.${ amount ? `\n${ amount }` : '' }${ silent }\n켤까요?`)) {
+			if (!confirm(`OKX 실계좌로 실제 주문을 넣습니다.\n자동매매 스타일 비중 그대로 주문하고, 1회 최대 자산의 ${ percent(maxEntry) }%, 하루 확정 손실이 자산의 ${ percent(dailyLoss) }%면 그날 새 진입을 멈춥니다.${ amount ? `\n${ amount }` : '' }${ silent }\n켤까요?`)) {
 				live.checked = false;
 				return;
 			}
@@ -5054,7 +5056,7 @@
 		}));
 		enabled.addEventListener('change', () => save({ enabled: enabled.checked }));
 		demo.addEventListener('change', () => save({ demoTrading: demo.checked }));
-		controls.append(field('스크리너 켜기', enabled), el('b', { text: '운용 방식' }), modes,
+		controls.append(field('스크리너 켜기', enabled), el('b', { text: '자동매매 스타일' }), modes,
 			el('b', { text: '노출 배수 (레버리지)' }), exposures, previewHint,
 			el('p', { class: 'hint', text: '자리가 다 찼을 때 자산 대비 총 노출입니다. 낮추면 진입 비중이 같은 비율로 줄고, 거래소 레버리지(격리)는 이 배수에 맞춰 정해집니다. 모의·실계좌 모두에 적용됩니다.' }),
 			el('b', { text: 'OKX 키' }),

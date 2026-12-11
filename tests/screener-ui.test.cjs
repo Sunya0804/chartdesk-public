@@ -36,8 +36,13 @@ function setup({ platform, native, missing, missingAccount, connected = false, t
 		],
 		okxRead: { connected: readAccount.connected }, enabled: false, preset: 'balanced', presets: {
 			balanced: { name: '추천(주식 40·코인 60)', size: 0.1, max: 8, coin: { size: 0.3, max: 8 }, note: '백테스트(2020-06~2026-12, 매일 평가) 연 62%, 최대 낙폭 −32%. 추천 방식의 서버 안내' },
+			pyramid: { name: '수익형(추천+불타기)', size: 0.1, max: 8, coin: { size: 0.3, max: 8, ladder: { n: 1, step: 2, move: false } }, note: '백테스트 연 89%, 최대 낙폭 −41%' },
+			steady: { name: '안정형(추천+VIX+하락장 숏)', size: 0.1, max: 8, coin: { size: 0.3, max: 8 }, maxExposure: 4.2,
+				vix: { above: 28, mult: 2 }, hedge: { size: 0.2 }, note: '백테스트 연 77%, 최대 낙폭 −33%' },
+			attack: { name: '공격형(불타기 사다리+VIX+하락장 숏)', size: 0.1, max: 8, coin: { size: 0.3, max: 8, ladder: { n: 3, step: 1.5, move: true } }, maxExposure: 4.2,
+				vix: { above: 28, mult: 2 }, hedge: { size: 0.2 }, note: '백테스트 연 135%, 최대 낙폭 −39%' },
 			basic: { name: '기본', size: 0.25, max: 8, note: '기본 방식의 서버 안내' },
-			aggressive: { name: '공격', size: 0.5, max: 8, note: '주식만 매일 평가 시 최대 낙폭 -82%. 권하지 않음' },
+			aggressive: { name: '옛 공격(주식 몰빵)', size: 0.5, max: 8, note: '주식만 매일 평가 시 최대 낙폭 -82%. 권하지 않음' },
 		},
 		strategies: { ibs: { name: 'IBS 눌림' } }, demoTrading: connected, okx: { connected, hint: connected ? '…1234' : '' },
 		positions: [{ sym: 'AMD', kind: 'ibs', day: '2026-12-01', entry: 100, held: 2 }],
@@ -112,16 +117,29 @@ test('신호 스크리너에 보유·대기와 최근 50건, 지난 보고서를
 	assert.deepEqual(calls.map(c => [c.route, c.options.method]), [['status', 'GET'], ['demo', 'GET']]);
 });
 
-test('운용 방식마다 서버의 진입 비율, 자리 수, 최대 노출과 안내를 표시한다', async () => {
+test('자동매매 스타일마다 서버의 진입 비율, 자리 수, 최대 노출과 안내를 표시한다', async () => {
 	const { box, state } = setup();
 	await tick();
+	assert.equal(named(box, '자동매매 스타일').tag, 'b');
+	const group = input(box, '자동매매 스타일');
 	const descriptions = {
 		balanced: '주식 진입 10%·최대 8개 / 코인 진입 30%·최대 8개 · 최대 노출 320%',
+		pyramid: '주식 진입 10%·최대 8개 / 코인 진입 30%·최대 8개 · 최대 노출 320%',
+		steady: '주식 진입 10%·최대 8개 / 코인 진입 30%·최대 8개 · 최대 노출 420%',
+		attack: '주식 진입 10%·최대 8개 / 코인 진입 30%·최대 8개 · 최대 노출 420%',
 		basic: '진입 25% · 최대 8개 (주식·코인 공용 자리) · 최대 노출 200%',
 		aggressive: '진입 50% · 최대 8개 (주식·코인 공용 자리) · 최대 노출 400%',
 	};
+	const summaries = {
+		balanced: '주식 10% · 코인 30% · 연 62% · 최대 낙폭 −32%',
+		pyramid: '주식 10% · 코인 30% · 불타기 · 연 89% · 최대 낙폭 −41%',
+		steady: '주식 10% · 코인 30% · VIX 확대 · 하락장 숏 · 연 77% · 최대 낙폭 −33%',
+		attack: '주식 10% · 코인 30% · VIX 확대 · 하락장 숏 · 불타기 3단 · 연 135% · 최대 낙폭 −39%',
+		basic: '진입 25%',
+		aggressive: '진입 50% · 최대 낙폭 -82% · 권하지 않음',
+	};
 	for (const [id, preset] of Object.entries(state.presets)) {
-		const label = find(box, n => n.tag === 'label' && n.children[0].value === id);
+		const label = find(group, n => n.tag === 'label' && n.children[0].value === id);
 		assert.equal(label.children[0].checked, id === 'balanced');
 		named(label, preset.name);
 		const card = find(box, n => n.children.includes(label));
@@ -130,7 +148,7 @@ test('운용 방식마다 서버의 진입 비율, 자리 수, 최대 노출과 
 		named(details, descriptions[id]);
 		named(details, preset.note);
 		const summary = find(label, n => n.tag === 'small');
-		assert.equal(summary.textContent, { balanced: '주식 10% · 코인 30% · 연 62% · 최대 낙폭 −32%', basic: '진입 25%', aggressive: '진입 50% · 최대 낙폭 -82% · 권하지 않음' }[id]);
+		assert.equal(summary.textContent, summaries[id]);
 		assert.equal(summary.className === 'down', id === 'aggressive');
 	}
 	assert.equal(all(box, n => n.textContent.includes('−54%')).length, 0);
@@ -423,7 +441,7 @@ test('실계좌 자동매매는 한도 확인 후 켜고 확인 없이 끈다', 
 	const prompts = [];
 	const { box, calls } = setup({ tradeConnected: true, confirm: prompt => { prompts.push(prompt); return approved; } });
 	await tick();
-	named(okxCard(box, '실계좌 자동매매'), '켜면 새 신호부터 모의 대신 실계좌로, 운용 방식의 비중 그대로 주문합니다. 안전장치: 1회 최대 자산의 35%, 하루 확정 손실이 자산의 10%면 그날 새 진입을 멈춥니다.');
+	named(okxCard(box, '실계좌 자동매매'), '켜면 새 신호부터 모의 대신 실계좌로, 자동매매 스타일의 비중 그대로 주문합니다. 안전장치: 1회 최대 자산의 35%, 하루 확정 손실이 자산의 10%면 그날 새 진입을 멈춥니다.');
 	const live = toggle(box, '실계좌 자동매매');
 	live.checked = true;
 	await live.emit('change');
@@ -435,7 +453,7 @@ test('실계좌 자동매매는 한도 확인 후 켜고 확인 없이 끈다', 
 	assert.equal(live.checked, true);
 	live.checked = false;
 	await live.emit('change');
-	const prompt = 'OKX 실계좌로 실제 주문을 넣습니다.\n운용 방식 비중 그대로 주문하고, 1회 최대 자산의 35%, 하루 확정 손실이 자산의 10%면 그날 새 진입을 멈춥니다.\n켤까요?';
+	const prompt = 'OKX 실계좌로 실제 주문을 넣습니다.\n자동매매 스타일 비중 그대로 주문하고, 1회 최대 자산의 35%, 하루 확정 손실이 자산의 10%면 그날 새 진입을 멈춥니다.\n켤까요?';
 	assert.deepEqual(prompts, [prompt, prompt]);
 	assert.deepEqual(calls.filter(c => c.route === 'config').map(c => c.body), [{ liveTrading: true }, { liveTrading: false }]);
 });
@@ -581,7 +599,7 @@ test('처음 설정 체크리스트는 남은 단계를 펼쳐 보이고, 알림
 	assert.equal(list.open, true);
 	assert.equal(list.children[0].textContent, '처음 설정 2/5');
 	assert.deepEqual(all(list, n => n.tag === 'li').map(n => n.textContent), ['① 텔레그램 연결 — 아직', '② 거래 키 — 완료',
-		'③ 운용 방식·배수 — 완료', '④ 스크리너 켜기 — 아직', '⑤ 실계좌 켜기 — 아직']);
+		'③ 자동매매 스타일·배수 — 완료', '④ 스크리너 켜기 — 아직', '⑤ 실계좌 켜기 — 아직']);
 	assert.equal(find(app.box, n => n.className === 'screener-settings').open, true);
 	const live = toggle(app.box, '실계좌 자동매매');
 	live.checked = true;

@@ -229,18 +229,18 @@ test('진입 주문도 성공 직후 저장한다(주문 정보가 든 매수만
 test('늦었거나 끊긴 봉(noAdds)에는 불타기 주문도 내지 않고 다음 봉에 뒤늦게 사지도 않는다', async (t) => {
 	const world = fakeWorld(t);
 	const pyramid = { ...live, preset: 'pyramid' };
-	const held = () => ({ sym: 'BTC', kind: 'oversold', dir: 1, entry: 100, stop: 90, atr: 5, demo: { sz: '1.00', tag: 'cdbtc', acct: 'live', guarded: true }, added: { price: 110, time: 1 } });
+	const held = () => ({ sym: 'BTC', kind: 'oversold', dir: 1, entry: 100, stop: 90, atr: 5, demo: { sz: '1.00', tag: 'cdbtc', acct: 'live', guarded: true }, adds: [{ price: 110, time: 1 }] });
 	let p = held();
 	await coinOrders(desk(pyramid, presetOf(pyramid).coin), { exits: [], cancels: [], keep: [p], entries: [], noAdds: true });
 	assert.equal(posts(world, false).length, 0);
-	assert.deepEqual([p.added.demo, p.added.skipped], [undefined, true]);
+	assert.deepEqual([p.adds[0].demo, p.adds[0].skipped], [undefined, true]);
 	await coinOrders(desk(pyramid, presetOf(pyramid).coin), { exits: [], cancels: [], keep: [p], entries: [] }); // 다음 봉
 	assert.equal(posts(world, false).length, 0);
 
 	p = held(); // 평소에는 산다(장중 감시의 불타기도 이 길)
 	await coinOrders(desk(pyramid, presetOf(pyramid).coin), { exits: [], cancels: [], keep: [p], entries: [] });
 	assert.equal(posts(world, false).length, 1);
-	assert.equal(p.added.demo.acct, 'live');
+	assert.equal(p.adds[0].demo.acct, 'live');
 });
 
 test('IBS 매수는 매도 지정가와 함께 진입가 −25% 비상 손절을 거래소에 건다', async (t) => {

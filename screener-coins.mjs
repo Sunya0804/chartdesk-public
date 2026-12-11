@@ -116,14 +116,16 @@ function step(position, bar, atr, first = false) {
  * 끝난 4시간봉으로 코인 포지션·대기 주문을 정리하고 새 신호를 낸다(입출력 없음).
  * series: { BTC: [{time, open, high, low, close, volume}] } 오래된 순(끝난 봉만). book: { lastBar, positions, pending }
  * max: 전체 자리 수, taken: 주식이 쓰는 자리(자리는 주식과 같이 쓴다).
- * pyramid: 불타기 ATR 배수(0이면 안 함). 롱이 진입가 + pyramid×ATR에 닿으면 같은 크기로 한 번 더 사고, 청산은 원래 포지션과 같이 한다.
- * 2020-06~2026-12 백테스트(bt/more.cjs)에서 1~3 ATR 모두 수익을 올렸고, 추가분도 자리 하나를 쓴다.
+ * ladder: 불타기 { n: 최대 횟수, step: 간격(진입 ATR 배수), move: 추가 뒤 손절 올림 } (null이면 안 함).
+ * 롱이 진입가 + k×step×ATR(k = 1…n)에 닿으면 같은 크기로 더 사고, 청산은 원래 포지션과 같이 한다. 추가분도 자리 하나를 쓴다.
+ * move면 k번째 추가 뒤 손절을 직전 단계 가격으로 올린다(1번째 → 진입가, 2번째 → 1번째 추가가 …). 올린 바닥은 floor에 적는다.
+ * 백테스트: 수익형 +2 ATR 1회(bt/more.cjs), 공격형 1.5 ATR×3 사다리(bt/wonyo-pyramid/run1m.cjs, 1분 경로 연 115%/MDD 39).
  * orders: 거래소에 실제로 걸린 지정가의 상태(Map ordId → { state: "live"|"filled"|"canceled", px: 평균 체결가 }).
  * 상태가 있는 대기 주문은 바이낸스 봉이 닿았는지가 아니라 거래소 체결을 따른다(없으면 예전처럼 봉으로만 본다).
  */
-export function evaluateCoins(series, book, max, taken = 0, pyramid = 0, orders = null) {
+export function evaluateCoins(series, book, max, taken = 0, ladder = null, orders = null) {
   const exits = [], keep = [], fills = [], cancels = [], adds = [];
-  const doubled = (list) => list.filter((p) => p.added).length;
+  const doubled = (list) => list.reduce((sum, p) => sum + (p.adds?.length ?? 0), 0);
   let free = max - taken - (book.positions?.length ?? 0) - (book.pending?.length ?? 0) - doubled(book.positions ?? []);
   const indexAfter = (bars, time) => bars.findIndex((bar) => bar.time > time);
   const atrs = Object.fromEntries(Object.entries(series).map(([sym, bars]) => [sym, atrOf(bars)]));
@@ -136,19 +138,18 @@ export function evaluateCoins(series, book, max, taken = 0, pyramid = 0, orders 
       const hit = step(position, bars[k], atr[k]);
       if (hit) return { ...position, ...hit };
       if (position.held >= COIN_RULES[position.kind].hold) return { ...position, exit: bars[k].close, why: `${position.held}봉 보유 한도` };
-      const level = position.entry + pyramid * position.atr;
-      if (pyramid && position.dir > 0 && !position.added && free > 0 && bars[k].high >= level) {
-        position.added = { price: Math.max(level, bars[k].open), time: bars[k].time };
+      for (let level = nextLevel(position, ladder); level !== null && free > 0 && bars[k].high >= level; level = nextLevel(position, ladder)) {
+        addLeg(position, ladder, Math.max(level, bars[k].open), bars[k].time);
         free--;
-        adds.push(position);
+        if (!adds.includes(position)) adds.push(position);
       }
     }
     return null;
   };
-  const close = (position, done) => exits.push({ ...done, ret: position.dir * (done.exit / position.entry - 1), ...(done.added ? { addRet: done.exit / done.added.price - 1 } : {}) });
+  const close = (position, done) => exits.push({ ...done, ret: position.dir * (done.exit / position.entry - 1), ...addRetOf(done, done.exit) });
 
   for (const original of book.positions ?? []) {
-    const position = { ...original }, bars = series[position.sym], from = bars ? indexAfter(bars, position.lastBar) : -1;
+    const position = { ...original, ...(original.adds ? { adds: [...original.adds] } : {}) }, bars = series[position.sym], from = bars ? indexAfter(bars, position.lastBar) : -1;
     const done = from >= 0 ? run(position, bars, from) : null;
     if (done) close(position, done);
     else keep.push(position);
@@ -197,7 +198,8 @@ export function evaluateCoins(series, book, max, taken = 0, pyramid = 0, orders 
   // 새 신호(마지막 끝난 봉).
   const btc = series.BTC, btcTrend = btc ? trendOf(btc) : null, last = btc?.at(-1)?.time;
   const candidates = [];
-  const busy = (sym, kind, dir) => [...keep, ...waiting].some((p) => p.sym === sym && (p.kind === kind || p.dir !== dir)) || exits.some((p) => p.sym === sym && p.kind === kind && p.lastBar === last);
+  // hedge: 하락장 BTC 숏을 들고 있으면(또는 이번 봉에 연다면) BTC 롱은 내지 않는다(넷 모드에서 서로 상쇄되지 않게).
+  const busy = (sym, kind, dir) => (book.hedge && sym === "BTC" && dir > 0) || [...keep, ...waiting].some((p) => p.sym === sym && (p.kind === kind || p.dir !== dir)) || exits.some((p) => p.sym === sym && p.kind === kind && p.lastBar === last);
   for (const sym of ICT_COINS) {
     const bars = series[sym];
     if (!bars || bars.length < 300 || bars.at(-1).time !== last) continue;
@@ -221,6 +223,31 @@ export function evaluateCoins(series, book, max, taken = 0, pyramid = 0, orders 
   }
   return { exits, keep, fills, cancels, waiting, entries, skipped, notices, btcTrend, last, adds: adds.filter((p) => keep.includes(p)) };
 }
+
+/** 다음 불타기 가격(더 살 수 없으면 null). */
+export function nextLevel(p, ladder) {
+  const n = p.adds?.length ?? 0;
+  return ladder && p.dir > 0 && n < ladder.n ? p.entry + (n + 1) * ladder.step * p.atr : null;
+}
+/** 불타기 한 번을 적고, move면 손절 바닥(floor)을 직전 단계 가격으로 올린다. */
+export function addLeg(p, ladder, price, time) {
+  p.adds = [...(p.adds ?? []), { price, time }];
+  if (!ladder.move) return;
+  const floor = p.adds.length === 1 ? p.entry : p.adds.at(-2).price;
+  p.floor = Math.max(p.floor ?? -Infinity, floor);
+  if (floor > p.stop) p.stop = floor;
+}
+/** 청산 기록용 불타기분 평균 수익률. */
+export const addRetOf = (p, exit) => (p.adds?.length ? { addRet: p.adds.reduce((sum, a) => sum + exit / a.price - 1, 0) / p.adds.length } : {});
+/** 예전 장부의 단일 불타기(added)를 사다리 목록(adds)으로 옮긴다. 그 자리에서 고친다. */
+export function migrateAdds(book) {
+  for (const p of book?.positions ?? []) {
+    if (p.added) (p.adds = [p.added]), delete p.added;
+  }
+  return book;
+}
+/** 실주문이 걸린 다리들(원 포지션 + 불타기분). */
+export const legsOf = (p) => [p.demo, ...(p.adds ?? []).map((a) => a.demo)].filter(Boolean);
 
 /** 새로 열 포지션/대기 주문으로 바꾼다(체결 정보 demo는 주문 뒤에 붙는다). */
 export function openFromEntry(entry, time) {
@@ -250,7 +277,7 @@ const TYPICAL = {
 };
 
 /** 매수 신호 한 건: 살 때 → 손절 → 팔 때(거래소 트레일링 스탑 값) → 선택 절반 익절 → 보통 보유 기간. */
-export function entryBlock(e, pyramid = 0, account = null, share = 0, auto = false) {
+export function entryBlock(e, ladder = null, account = null, share = 0, auto = false) {
   const rule = COIN_RULES[e.kind], r = Math.abs(e.entry - e.stop), down = `${fmt(e.stop)} (${pct(-r / e.entry)})`;
   if (!rule.limitTp) return `🟢 매수 · ${e.sym} ${rule.name}\n💰 살 때: ${fmt(e.entry)}\n🛑 손절: ${down}${e.tp ? `\n📈 익절: ${fmt(e.tp)}` : ""}`;
   const tp = e.entry + rule.limitTp * r, money = amountLine(account, share, e.entry, e.sym);
@@ -271,7 +298,9 @@ export function entryBlock(e, pyramid = 0, account = null, share = 0, auto = fal
   // auto: 자동매매가 주문을 걸어 주므로 손으로 걸 주문 안내(트레일링 스탑 값·선택 익절)는 뺀다.
   if (auto) lines.splice(0, lines.length, ...lines.filter((line) => !line?.startsWith("   ↳ 거래소 트레일링")));
   else lines.push(`🎯 (선택) 절반만 익절 지정가 ${fmt(tp)} (${pct(rule.limitTp * r / e.entry)}) · 닿는 건 ${TYPICAL[e.kind].tpOdds}`);
-  if (pyramid) lines.push(`➕ 불타기: ${fmt(e.entry + pyramid * e.atr)}(+${pyramid} ATR) 닿으면 같은 크기 한 번 더${money ? ` (${usdt(account.equity * share)} USDT)` : ""}`);
+  const each = money ? ` (${usdt(account.equity * share)} USDT)` : "";
+  if (ladder?.n === 1) lines.push(`➕ 불타기: ${fmt(e.entry + ladder.step * e.atr)}(+${ladder.step} ATR) 닿으면 같은 크기 한 번 더${each}`);
+  else if (ladder) lines.push(`➕ 불타기: ${Array.from({ length: ladder.n }, (_, k) => fmt(e.entry + (k + 1) * ladder.step * e.atr)).join(" · ")}(+${ladder.step} ATR 간격) 닿을 때마다 같은 크기 더${each}${ladder.move ? " · 살 때마다 손절을 직전 단계로 올림" : ""}`);
   lines.push(`🕒 보유: ${TYPICAL[e.kind].hold}`);
   return lines.filter(Boolean).join("\n");
 }
@@ -298,17 +327,17 @@ export function coinChartSvg(e, bars) {
 
 export function formatCoinReport(result, used, preset, account = null, auto = false) {
   const share = preset.coin?.size ?? preset.size, extra = account?.equity > 0 ? ` (${usdt(account.equity * share)} USDT)` : "";
-  const pyramid = preset.coin?.pyramid ?? 0, addAt = (p) => (pyramid && p.dir > 0 ? ` · ${fmt(p.entry + pyramid * p.atr)} 닿으면 불타기` : "");
+  const ladder = preset.coin?.ladder ?? null, addAt = (p) => (nextLevel(p, ladder) === null ? "" : ` · ${fmt(nextLevel(p, ladder))} 닿으면 불타기`);
   const head = [`📊 코인 4시간봉 ${at(result.last + BAR)} 마감 · BTC ${result.btcTrend ?? "-"}`];
-  for (const x of result.exits) head.push(`🔴 청산 · ${x.sym} ${COIN_RULES[x.kind].name} · ${x.why} ${fmt(x.exit)} · ${pct(x.ret)}${x.added ? ` · 불타기분 ${pct(x.addRet)}` : ""}`);
-  for (const a of result.adds ?? []) head.push(`➕ 불타기 · ${a.sym} ${COIN_RULES[a.kind].name} · ${fmt(a.added.price)}에서 같은 크기 추가${extra} · 손절·청산은 기존과 같이`);
+  for (const x of result.exits) head.push(`🔴 청산 · ${x.sym} ${COIN_RULES[x.kind].name} · ${x.why} ${fmt(x.exit)} · ${pct(x.ret)}${x.adds?.length ? ` · 불타기분 ${x.adds.length}번 평균 ${pct(x.addRet)}` : ""}`);
+  for (const a of result.adds ?? []) head.push(`➕ 불타기 · ${a.sym} ${COIN_RULES[a.kind].name} · ${fmt(a.adds.at(-1).price)}에서 같은 크기 추가(${a.adds.length}번째)${extra} · 손절 ${fmt(a.stop)}`);
   for (const f of result.fills) head.push(`✅ 체결 · ${f.sym} ${COIN_RULES[f.kind].name} · ${fmt(f.entry)}`);
   for (const c of result.cancels) head.push(`❎ 취소 · ${c.sym} ${COIN_RULES[c.kind].name} 지정가 · ${c.why}`);
-  const blocks = [head.join("\n"), ...result.entries.map((e) => entryBlock(e, pyramid, account, share, auto))];
+  const blocks = [head.join("\n"), ...result.entries.map((e) => entryBlock(e, ladder, account, share, auto))];
   const tail = [];
   for (const n of result.notices ?? []) tail.push(`ℹ️ 참고(자동매매 안 함) · ${n.sym} ${COIN_RULES[n.kind].name} ${n.dir > 0 ? "롱" : "숏"} · 기준가 ${fmt(n.entry)} · 손절 ${fmt(n.stop)}${n.tp ? ` · 익절 ${fmt(n.tp)}` : ""} (검증에서 손실)`);
   if (result.skipped.length) tail.push(`⏸ 자리 없음: ${result.skipped.map((e) => `${e.sym}(${COIN_RULES[e.kind].name})`).join(", ")}`);
-  for (const p of result.keep) tail.push(`📦 보유 · ${p.sym} ${COIN_RULES[p.kind].name} · 진입 ${fmt(p.entry)}${p.added ? `(+불타기 ${fmt(p.added.price)})` : ""} · 손절 ${fmt(p.stop)}${p.tp ? ` · 익절 ${fmt(p.tp)}` : ""}${p.added ? "" : addAt(p)}`);
+  for (const p of result.keep) tail.push(`📦 보유 · ${p.sym} ${COIN_RULES[p.kind].name} · 진입 ${fmt(p.entry)}${p.adds?.length ? `(+불타기 ${p.adds.map((a) => fmt(a.price)).join("·")})` : ""} · 손절 ${fmt(p.stop)}${p.tp ? ` · 익절 ${fmt(p.tp)}` : ""}${addAt(p)}`);
   for (const w of result.waiting) tail.push(`⏳ 대기 · ${w.sym} ${COIN_RULES[w.kind].name} 지정가 ${fmt(w.entry)} · ${w.waited}/12봉`);
   tail.push(preset.coin ? `🪑 코인 자리 ${used}/${preset.coin.max}` : `🪑 자리 ${used}/${preset.max} (주식 포함)`);
   if (account) {
@@ -323,10 +352,10 @@ export function formatCoinReport(result, used, preset, account = null, auto = fa
 /**
  * 장중 감시: 4시간봉 마감 때 세운 계획 가격(지정가·손절·익절·불타기)에 최근 1분봉이 닿았는지 본다. 같은 가격은 한 번만 알린다.
  * 실계좌·모의 주문이 걸린 포지션(demo)의 지정가·손절·익절 도달은 알리지 않는다(거래소 체결 알림과 겹친다). 불타기는 그대로 알린다.
- * 불타기는 닿는 즉시 added를 적어 마감 처리(evaluateCoins)가 다시 추가하지 않게 한다. 백테스트도 닿은 가격에 산다고 봤다.
+ * 불타기는 닿는 즉시 adds에 적어 마감 처리(evaluateCoins)가 다시 추가하지 않게 한다. 백테스트도 닿은 가격에 산다고 봤다.
  * minutes: { SOL: [{time, high, low, close}] }, free: 불타기에 쓸 수 있는 남은 자리.
  */
-export function watchCoins(book, minutes, { pyramid = 0, free = 0 } = {}) {
+export function watchCoins(book, minutes, { ladder = null, free = 0 } = {}) {
   const alerts = [], adds = [];
   const touched = (sym, test) => (minutes[sym] ?? []).find(test);
   for (const o of book.pending ?? []) {
@@ -347,12 +376,11 @@ export function watchCoins(book, minutes, { pyramid = 0, free = 0 } = {}) {
       p.seen = { ...p.seen, tp: true };
       if (!p.demo) alerts.push(`🎯 익절가 도달 · ${p.sym} ${COIN_RULES[p.kind].name} ${fmt(p.tp)}`);
     }
-    const level = p.entry + pyramid * p.atr, hit = pyramid && d > 0 && !p.added && free > 0 && touched(p.sym, (m) => m.high >= level);
-    if (hit) {
-      p.added = { price: level, time: hit.time };
+    for (let level = nextLevel(p, ladder), hit; level !== null && free > 0 && (hit = touched(p.sym, (m) => m.high >= level)); level = nextLevel(p, ladder)) {
+      addLeg(p, ladder, level, hit.time);
       free--;
-      adds.push(p);
-      alerts.push(`➕ 불타기 · ${p.sym} ${COIN_RULES[p.kind].name} · ${fmt(level)}(+${pyramid} ATR) 도달, 같은 크기 추가 매수 · 손절 ${fmt(p.stop)}`);
+      if (!adds.includes(p)) adds.push(p);
+      alerts.push(`➕ 불타기 · ${p.sym} ${COIN_RULES[p.kind].name} · ${fmt(level)}(+${p.adds.length * ladder.step} ATR) 도달, 같은 크기 추가 매수(${p.adds.length}번째) · 손절 ${fmt(p.stop)}`);
     }
   }
   return { alerts, adds };
@@ -365,9 +393,9 @@ export async function loadMinutes(sym) {
   return (await upstream.json()).map((k) => ({ time: Math.floor(k[0] / 1000), high: +k[2], low: +k[3], close: +k[4] }));
 }
 
-/** 바이낸스 4시간봉 1000개 중 끝난 봉만. */
-export async function loadCoin(sym, now = Date.now()) {
-  const upstream = await fetch(`${BINANCE}/fapi/v1/klines?symbol=${sym}USDT&interval=4h&limit=1000`, { signal: AbortSignal.timeout(15_000) });
+/** 바이낸스 4시간봉 limit개(최대 1500) 중 끝난 봉만. */
+export async function loadCoin(sym, now = Date.now(), limit = 1000) {
+  const upstream = await fetch(`${BINANCE}/fapi/v1/klines?symbol=${sym}USDT&interval=4h&limit=${limit}`, { signal: AbortSignal.timeout(15_000) });
   if (!upstream.ok) throw new Error(`${sym} 4시간봉 HTTP ${upstream.status}`);
   return (await upstream.json())
     .filter((k) => k[6] < now)

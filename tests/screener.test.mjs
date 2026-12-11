@@ -128,19 +128,19 @@ test('불타기: 진입가+2 ATR에 닿으면 한 번만 추가하고, 청산 �
 	const rise = coinBars(250, (i, b) => { if (i >= 240) { b.high = 100 + (i - 239) * 3; b.close = b.high - 1; b.low = b.high - 2; } });
 	const position = openFromEntry({ sym: 'SOL', kind: 'lshape', dir: 1, entry: 100, stop: 92, atr: 2 }, rise[239].time);
 	assert.equal(evaluateCoins({ BTC: rise, SOL: rise }, { positions: [position] }, 8).adds.length, 0);
-	const r = evaluateCoins({ BTC: rise, SOL: rise }, { positions: [position] }, 8, 0, 2);
+	const r = evaluateCoins({ BTC: rise, SOL: rise }, { positions: [position] }, 8, 0, { n: 1, step: 2, move: false });
 	assert.equal(r.adds.length, 1);
-	assert.equal(r.keep[0].added.price, 104); // 240번 봉 고가 103, 241번 봉에서 104에 닿음
+	assert.equal(r.keep[0].adds[0].price, 104); // 240번 봉 고가 103, 241번 봉에서 104에 닿음
 	assert.match(formatCoinReport(r, 2, { ...PRESETS.pyramid, ...PRESETS.pyramid.coin, coin: PRESETS.pyramid.coin }), /➕ 불타기 · SOL ㄴ자 · 104/);
 	// 이미 추가한 포지션은 다시 추가하지 않고, 손절 때 추가분 수익률을 따로 낸다.
 	const drop = coinBars(260, (i, b) => { if (i >= 240 && i < 250) { b.high = 100 + (i - 239) * 3; b.close = b.high - 1; b.low = b.high - 2; } if (i >= 250) { b.high = 80; b.low = 70; b.close = 75; } });
-	const later = evaluateCoins({ BTC: drop, SOL: drop }, { positions: [r.keep[0]] }, 8, 0, 2);
+	const later = evaluateCoins({ BTC: drop, SOL: drop }, { positions: [r.keep[0]] }, 8, 0, { n: 1, step: 2, move: false });
 	assert.equal(later.adds.length, 0);
 	assert.equal(later.exits.length, 1);
 	assert.ok(Math.abs(later.exits[0].addRet - (later.exits[0].exit / 104 - 1)) < 1e-12);
 	// 자리가 없으면 추가하지 않는다.
 	const full = Array.from({ length: 7 }, (_, k) => openFromEntry({ sym: `Z${k}`, kind: 'lshape', dir: 1, entry: 100, stop: 92, atr: 2 }, rise[239].time));
-	assert.equal(evaluateCoins({ BTC: rise, SOL: rise }, { positions: [position, ...full] }, 8, 0, 2).adds.length, 0);
+	assert.equal(evaluateCoins({ BTC: rise, SOL: rise }, { positions: [position, ...full] }, 8, 0, { n: 1, step: 2, move: false }).adds.length, 0);
 });
 
 test('장중 감시: 계획 가격에 닿은 1분봉이 있으면 한 번만 알리고, 불타기는 바로 적는다', () => {
@@ -149,15 +149,15 @@ test('장중 감시: 계획 가격에 닿은 1분봉이 있으면 한 번만 알
 		pending: [{ sym: 'ETH', kind: 'ictLong', dir: 1, entry: 50, stop: 48 }],
 	};
 	const minutes = { SOL: [{ time: 1, high: 104.5, low: 101, close: 104 }], ETH: [{ time: 1, high: 52, low: 49.9, close: 50 }] };
-	const first = watchCoins(book, minutes, { pyramid: 2, free: 1 });
+	const first = watchCoins(book, minutes, { ladder: { n: 1, step: 2, move: false }, free: 1 });
 	assert.equal(first.adds.length, 1);
-	assert.equal(book.positions[0].added.price, 104);
+	assert.equal(book.positions[0].adds[0].price, 104);
 	assert.ok(first.alerts.some((a) => a.startsWith('➕ 불타기 · SOL')));
 	assert.ok(first.alerts.some((a) => a.startsWith('🔔 지정가 도달 · ETH')));
-	assert.deepEqual(watchCoins(book, minutes, { pyramid: 2, free: 1 }).alerts, []);
+	assert.deepEqual(watchCoins(book, minutes, { ladder: { n: 1, step: 2, move: false }, free: 1 }).alerts, []);
 	// 손절선에 닿으면 알리고, 자리가 없으면 불타기는 하지 않는다.
 	const other = { positions: [{ sym: 'BTC', kind: 'ictLong', dir: 1, entry: 100, stop: 95, atr: 2 }] };
-	const hit = watchCoins(other, { BTC: [{ time: 1, high: 110, low: 94, close: 96 }] }, { pyramid: 2, free: 0 });
+	const hit = watchCoins(other, { BTC: [{ time: 1, high: 110, low: 94, close: 96 }] }, { ladder: { n: 1, step: 2, move: false }, free: 0 });
 	assert.equal(hit.adds.length, 0);
 	assert.ok(hit.alerts[0].startsWith('🛑 손절가 도달 · BTC'));
 });

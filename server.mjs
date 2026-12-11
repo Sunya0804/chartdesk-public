@@ -7,7 +7,7 @@ import { appendFile, copyFile, mkdir, readFile, rename, rm, writeFile } from "no
 import { homedir, tmpdir } from "node:os";
 import { delimiter, dirname, extname, join, normalize, resolve, sep } from "node:path";
 import { fileURLToPath } from "node:url";
-import { breakerView, checkReadKey, checkTradeKey, createScreener, demoAccount, EXPOSURES, LIVE_LIMITS, livePreview, PRESETS, readAccountStatus, SECTORS, STRATEGIES } from "./screener.mjs";
+import { breakerView, checkReadKey, checkTradeKey, createScreener, demoAccount, EXPOSURES, exposureOf, LIVE_LIMITS, livePreview, PRESETS, readAccountStatus, SECTORS, STRATEGIES } from "./screener.mjs";
 
 const home = fileURLToPath(new URL(".", import.meta.url));
 const root = join(home, "public");
@@ -1246,7 +1246,7 @@ export async function telegramCommand(text, now = Date.now()) {
   }
   if (action === "close") {
     const state = await loadScreenerState();
-    const count = [...(state.positions ?? []), ...(state.coin?.positions ?? []), ...(state.coin?.pending ?? [])].filter((p) => p.demo?.acct === "live" || p.added?.demo?.acct === "live").length;
+    const count = [...(state.positions ?? []), ...(state.coin?.positions ?? []), ...(state.coin?.pending ?? [])].filter((p) => p.demo?.acct === "live" || [p.added, ...(p.adds ?? [])].some((a) => a?.demo?.acct === "live")).length + (state.hedge?.open?.demo?.acct === "live" ? 1 : 0);
     if (!count) return "앱이 연 실계좌 포지션이 없습니다.";
     closeAsked = now;
     return `앱이 연 실계좌 포지션·대기 주문 ${count}개를 시장가로 정리하고 자동매매를 멈춥니다. 맞으면 2분 안에 /정리확인 을 보내세요.`;
@@ -1339,7 +1339,8 @@ async function screenerStatus(config) {
     checks: { telegram: Boolean(telegram?.token && telegram?.chatId), tradeKey: Boolean(config.okxTrade?.key), screener: Boolean(config.enabled), live: Boolean(config.liveTrading) },
     enabled: Boolean(config.enabled),
     preset: PRESETS[config.preset] ? config.preset : "balanced",
-    presets: PRESETS,
+    // maxExposure: VIX 확대일 주식·하락장 숏까지 넣은 최대 명목 노출(자산 배수). 화면 카드가 이 값을 쓴다.
+    presets: Object.fromEntries(Object.entries(PRESETS).map(([id, p]) => [id, { ...p, maxExposure: exposureOf(p) }])),
     strategies: STRATEGIES,
     sectors: SECTORS,
     demoTrading: Boolean(config.demoTrading),
@@ -1349,7 +1350,7 @@ async function screenerStatus(config) {
     okxTrade: { connected: Boolean(config.okxTrade?.key), hint: hint(config.okxTrade?.key) },
     liveLimits: LIVE_LIMITS,
     // 실계좌로 주문해 둔 장부 항목 수(주식·코인 보유와 대기 지정가). 자동매매를 꺼도 0보다 크면 정리할 것이 남아 있다.
-    livePositions: [...(state.positions ?? []), ...(state.coin?.positions ?? []), ...(state.coin?.pending ?? [])].filter((p) => p.demo?.acct === "live" || p.added?.demo?.acct === "live").length,
+    livePositions: [...(state.positions ?? []), ...(state.coin?.positions ?? []), ...(state.coin?.pending ?? [])].filter((p) => p.demo?.acct === "live" || [p.added, ...(p.adds ?? [])].some((a) => a?.demo?.acct === "live")).length + (state.hedge?.open?.demo?.acct === "live" ? 1 : 0),
     exposure: typeof config.exposure === "number" ? config.exposure : "full",
     exposures: EXPOSURES,
     healthcheckUrl: typeof config.healthcheckUrl === "string" ? config.healthcheckUrl : "",
@@ -1387,7 +1388,7 @@ async function handleScreener(req, res, url) {
     const fail = (message) => sendJson(res, 400, { error: message });
     const credsOf = (given) => Object.fromEntries(["key", "secret", "passphrase"].map((name) => [name, typeof given[name] === "string" ? given[name].trim() : ""]));
     const whole = (creds) => creds.key && creds.secret && creds.passphrase && !Object.values(creds).some((v) => v.length > 200);
-    if (typeof body.preset === "string" && !PRESETS[body.preset]) return fail("없는 운용 방식입니다");
+    if (typeof body.preset === "string" && !PRESETS[body.preset]) return fail("없는 자동매매 스타일입니다");
     if ("exposure" in body && !EXPOSURES.some((e) => e.value === body.exposure)) return fail("없는 노출 배수입니다");
     // 생존 신호 주소(선택): 빈 글이면 지운다. 비밀이 아니라 상태에 그대로 보여 준다.
     let health;
@@ -1477,7 +1478,7 @@ async function handleScreener(req, res, url) {
     const exposure = url.searchParams.get("exposure"), preset = url.searchParams.get("preset");
     const picked = exposure === null ? undefined : EXPOSURES.find((e) => String(e.value) === exposure)?.value;
     if ((exposure !== null && picked === undefined) || (preset !== null && !PRESETS[preset])) {
-      sendJson(res, 400, { error: exposure !== null && picked === undefined ? "없는 노출 배수입니다" : "없는 운용 방식입니다" });
+      sendJson(res, 400, { error: exposure !== null && picked === undefined ? "없는 노출 배수입니다" : "없는 자동매매 스타일입니다" });
       return;
     }
     sendJson(res, 200, await livePreview(config, { exposure: picked, preset: preset ?? undefined }));

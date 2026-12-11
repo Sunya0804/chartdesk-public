@@ -6,7 +6,7 @@
 import { createHmac } from "node:crypto";
 import { fmtPrice, signalChartSvg } from "./signal-chart.mjs";
 import { closedPositions, createWeekly } from "./screener-weekly.mjs";
-import { BAR, COINS, COIN_RULES, ICT_COINS, amountLine, atrOf, coinChartSvg, evaluateCoins, formatCoinReport, loadCoin, loadMinutes, openFromEntry, watchCoins } from "./screener-coins.mjs";
+import { BAR, COINS, COIN_RULES, ICT_COINS, addRetOf, amountLine, atrOf, coinChartSvg, evaluateCoins, formatCoinReport, legsOf, loadCoin, loadMinutes, migrateAdds, openFromEntry, watchCoins } from "./screener-coins.mjs";
 
 export const SECTORS = {
   반도체: ["NVDA", "AMD", "AVGO", "TSM", "MU", "QCOM", "INTC", "AMAT", "LRCX", "ASML"],
@@ -22,13 +22,20 @@ export const STRATEGIES = {
   // 고정 익절(+2~+10 ATR, +10~+50%)은 모두 50일선 청산보다 나빠 걸지 않는다.
   trend: { name: "50일선 추세", sectors: ["반도체", "고변동성장"], maxHold: 300, typical: "보통 4거래일(대부분 금방 손절) · 4번 중 1번은 15거래일 넘게, 10번 중 1번은 50거래일 넘게" },
 };
-// size: 진입마다 자산의 몇 배(명목), max: 동시에 들 수 있는 포지션 수.
+// 자동매매 스타일. size: 진입마다 자산의 몇 배(명목), max: 동시에 들 수 있는 포지션 수.
 // coin이 있으면 코인은 자리를 따로 쓴다(주식과 코인 상관이 낮아 나눠 담는 편이 낙폭이 작았다). note는 화면 안내 문구.
+// coin.ladder: 코인 불타기 { n 횟수, step ATR 간격, move 추가 뒤 손절 올림 }(screener-coins.mjs evaluateCoins).
+// vix(B): 전날 VIX 종가가 above를 넘으면 그날 주식 진입 비중을 mult배로(bt/regime/vix.cjs, 28·2배).
+// hedge(C): BTC가 일봉 200일선 아래이고 그 선이 20일 전보다 낮으면 자산의 size만큼 BTC 숏(bt/wonyo-short/r5.cjs).
+// breaker: '원 전략 그대로'일 때의 낙폭 차단 한도(없으면 BREAKER_LIMITS.full). 숫자는 bt/combined/combo.cjs 1분 경로 2020-06~2026-12.
+const VIX_RULE = { above: 28, mult: 2 }, HEDGE_RULE = { size: 0.2 };
 export const PRESETS = {
   balanced: { name: "추천(주식 40·코인 60)", size: 0.1, max: 8, coin: { size: 0.3, max: 8 }, note: "백테스트(2020-06~2026-12, 매일 평가) 연 62%, 최대 낙폭 −32%. 주식 진입 10%·코인 진입 30%, 최대 노출 320%" },
-  pyramid: { name: "수익형(추천+불타기)", size: 0.1, max: 8, coin: { size: 0.3, max: 8, pyramid: 2 }, note: "추천과 같고, 코인이 진입가+2 ATR에 닿으면 같은 크기로 한 번 더 산다. 백테스트 연 89%, 최대 낙폭 −41%. 최대 노출은 추천과 같은 320%" },
+  pyramid: { name: "수익형(추천+불타기)", size: 0.1, max: 8, coin: { size: 0.3, max: 8, ladder: { n: 1, step: 2, move: false } }, note: "추천과 같고, 코인이 진입가+2 ATR에 닿으면 같은 크기로 한 번 더 산다. 백테스트 연 89%, 최대 낙폭 −41%. 최대 노출은 추천과 같은 320%" },
+  steady: { name: "안정형(추천+VIX+하락장 숏)", size: 0.1, max: 8, vix: VIX_RULE, hedge: HEDGE_RULE, coin: { size: 0.3, max: 8 }, note: "추천에 두 가지를 더함: 전날 VIX가 28을 넘으면 주식 진입 10→20%, BTC가 내리는 200일선 아래면 BTC 숏 20%. 백테스트 연 77%, 최대 낙폭 −33%. 나쁜 가정을 겹친 스트레스 테스트에서도 추천보다 나았다" },
+  attack: { name: "공격형(불타기 사다리+VIX+하락장 숏)", size: 0.1, max: 8, vix: VIX_RULE, hedge: HEDGE_RULE, coin: { size: 0.3, max: 8, ladder: { n: 3, step: 1.5, move: true } }, breaker: 0.5, note: "안정형에 코인 불타기 사다리를 더함: 진입가+1.5·3·4.5 ATR에서 같은 크기로 더 사고, 살 때마다 손절을 직전 단계로 올린다. 백테스트 연 135%, 최대 낙폭 −39%(최근 1년 연 121%). 나쁜 가정을 겹친 스트레스 테스트에서 크게 잃을 확률 40%. 낙폭 차단 −50%" },
   basic: { name: "기본", size: 0.25, max: 8, note: "주식·코인이 자리 8개를 같이 씀. 주식만 매일 평가 시 최대 낙폭 −52%" },
-  aggressive: { name: "공격", size: 0.5, max: 8, note: "주식만 매일 평가 시 최대 낙폭 −82%. 권하지 않음" },
+  aggressive: { name: "옛 공격(주식 몰빵)", size: 0.5, max: 8, note: "주식만 매일 평가 시 최대 낙폭 −82%. 권하지 않음" },
 };
 export const SYMBOLS = [...new Set(Object.values(SECTORS).flat())];
 const symbolsOf = (kind) => STRATEGIES[kind].sectors.flatMap((sector) => SECTORS[sector]);
@@ -107,6 +114,19 @@ export function evaluate(series, positions, preset, session, taken = 0) {
   return { exits, keep, holding, entries: candidates.slice(0, room), skipped: candidates.slice(room) };
 }
 
+// ---------- 하락장 숏(C) · VIX 확대(B) ----------
+// 하락장 숏: BTC 4시간 종가 < 1200봉 평균(일봉 200일선)이고 그 평균이 120봉(20일) 전보다 낮으면 BTC 숏, 풀리면 정리. 4시간봉 마감마다 본다.
+// 백테스트에는 손절이 없다. 거래소엔 2배 격리(청산선 약 +48%)에 +40% 비상 손절만 건다(2022-11 저점 뒤 200일선 회복까지 약 +29%).
+export const HEDGE = { sym: "BTC", name: "하락장 숏", ma: 1200, slope: 120, bars: 1500, lever: 2, emergencyStop: 0.4 };
+/** 끝난 BTC 4시간봉으로 하락장 숏 조건. 봉이 모자라면 null. */
+export function hedgeWant(bars) {
+  if (!bars || bars.length < HEDGE.ma + HEDGE.slope) return null;
+  const ma = sma(bars.map((bar) => bar.close), HEDGE.ma), i = bars.length - 1;
+  return { want: ma[i] < ma[i - HEDGE.slope] && bars[i].close < ma[i], close: bars[i].close, ma: ma[i], time: bars[i].time };
+}
+/** 신호일(session) 전 거래일의 VIX 종가(백테스트와 같은 '전날 종가'). 없으면 null. */
+export const vixBefore = (bars, session) => bars.filter((bar) => dayOf(bar.time) < session).at(-1)?.close ?? null;
+
 /** 주식 매수 신호 차트(SVG, 일봉). 시나리오 날짜 수는 보유 기간 백테스트 중앙값(IBS 3일, 추세 4일·길면 15일+) 근처. */
 export function stockChartSvg(e, bars) {
   const levels = [{ price: e.price, to: e.price * 1.003, label: "매수 가격대", color: "#26a69a" }];
@@ -172,7 +192,7 @@ export function formatReport({ session, result, preset, prices = {}, demo = null
 // ---------- 데이터 ----------
 /** 야후 일봉 중 끝난 정규장 봉만 돌려준다. */
 export async function loadDaily(sym, now = Date.now()) {
-  const upstream = await fetch(`${YAHOO}/v8/finance/chart/${sym}?interval=1d&range=2y`, { headers: { "user-agent": "Mozilla/5.0" }, signal: AbortSignal.timeout(15_000) });
+  const upstream = await fetch(`${YAHOO}/v8/finance/chart/${encodeURIComponent(sym)}?interval=1d&range=2y`, { headers: { "user-agent": "Mozilla/5.0" }, signal: AbortSignal.timeout(15_000) });
   if (!upstream.ok) throw new Error(`${sym} 일봉 HTTP ${upstream.status}`);
   const result = (await upstream.json()).chart?.result?.[0];
   const quote = result?.indicators?.quote?.[0];
@@ -285,13 +305,14 @@ export const EXPOSURES = [
   { value: 2, name: "2배", note: "추천 기준 백테스트 연 39% · 최대 낙폭 −22%" },
   { value: 1, name: "1배 (레버리지 없음)", note: "추천 기준 백테스트 연 19% · 최대 낙폭 −12%" },
 ];
-const exposureOf = (p) => p.size * p.max + (p.coin ? p.coin.size * p.coin.max : 0);
-/** 설정의 운용 방식에 노출 배수를 적용한 비중. */
+/** 자리가 다 찼을 때 명목 노출(자산 배수). VIX 확대일의 주식과 하락장 숏까지 넣은 최대치. 불타기분은 코인 자리 안에서 산다. */
+export const exposureOf = (p) => p.size * p.max * (p.vix?.mult ?? 1) + (p.coin ? p.coin.size * p.coin.max : 0) + (p.hedge?.size ?? 0);
+/** 설정의 자동매매 스타일에 노출 배수를 적용한 비중. */
 export function presetOf(config) {
   const base = PRESETS[config.preset] ?? PRESETS.balanced;
   const scale = typeof config.exposure === "number" ? Math.min(1, config.exposure / exposureOf(base)) : 1;
   if (scale === 1) return base;
-  return { ...base, size: base.size * scale, ...(base.coin ? { coin: { ...base.coin, size: base.coin.size * scale } } : {}) };
+  return { ...base, size: base.size * scale, ...(base.coin ? { coin: { ...base.coin, size: base.coin.size * scale } } : {}), ...(base.hedge ? { hedge: { ...base.hedge, size: base.hedge.size * scale } } : {}) };
 }
 const leverOf = (config) => Math.max(1, Math.ceil(exposureOf(presetOf(config)) - 1e-9));
 /** 진입 1회 명목 금액(USDT). 실제 주문과 미리보기가 같이 쓴다. */
@@ -303,7 +324,7 @@ const contractsOf = (budget, price, spec) => Math.floor(budget / (price * Number
 // 실계좌 USDT 자산(평가손익 포함)이 고점에서 이만큼 빠지면 새 진입만 멈춘다(청산·손절·익절은 계속).
 // 백테스트 최대 낙폭(33/22/12%)보다 조금 넉넉해 정상 하락에선 안 걸리고 고장·폭락만 잡는다. 60%에서 주의 알림 한 번.
 export const BREAKER_LIMITS = { full: 0.35, 2: 0.25, 1: 0.15 };
-export const breakerLimit = (config) => BREAKER_LIMITS[typeof config.exposure === "number" ? config.exposure : "full"] ?? BREAKER_LIMITS.full;
+export const breakerLimit = (config) => (typeof config.exposure === "number" ? BREAKER_LIMITS[config.exposure] : PRESETS[config.preset]?.breaker) ?? BREAKER_LIMITS.full;
 /** 새 자산으로 차단기 상태를 갱신한다(입출력 없음). alerts: 이번에 처음 넘은 단계의 알림 글. */
 export function breakerStep(prev, equity, limit, now = Date.now()) {
   const b = { peak: 0, equity: 0, warned: false, tripped: false, trippedAt: null, ...prev }, alerts = [];
@@ -457,9 +478,9 @@ async function demoTrader(credentials, preset, { lever = 1, limits = null, guard
   const sideOf = (dir) => (hedge ? { posSide: dir > 0 ? "long" : "short" } : {});
   const tag = () => `cd${Date.now().toString(36)}${Math.random().toString(36).slice(2, 8)}`;
 
-  async function open({ sym, dir, price, limit = null, tp = null, sl = null, maxLever = Infinity }) {
+  async function open({ sym, dir, price, limit = null, tp = null, sl = null, maxLever = Infinity, size = preset.size }) {
     const spec = await instrument(sym);
-    const sz = contractsOf(budgetOf(account.equity, preset.size, limits), price, spec);
+    const sz = contractsOf(budgetOf(account.equity, size, limits), price, spec);
     if (!(sz >= Number(spec.minSz))) throw new Error(`수량 ${sz}이 최소 ${spec.minSz}보다 작습니다`);
     const text = sz.toFixed(decimals(spec.lotSz)), id = tag();
     await okx(credentials, "POST", "/api/v5/account/set-leverage", { instId: instId(sym), lever: String(Math.min(lever, maxLever, Number(spec.lever) || lever)), mgnMode: "isolated", ...sideOf(dir) });
@@ -512,18 +533,18 @@ async function demoTrader(credentials, preset, { lever = 1, limits = null, guard
   }
 
   /** 이 포지션에 우리가 건 예약 주문(손절·익절·추적). 못 읽으면 오류를 던진다. */
-  async function pendingOf(sym, demo, keep = null) {
+  async function pendingOf(sym, demo, keep = null, kinds = ["conditional,oco", "move_order_stop"]) {
     const found = [];
-    for (const types of ["conditional,oco", "move_order_stop"]) {
+    for (const types of kinds) {
       const list = await okx(credentials, "GET", `/api/v5/trade/orders-algo-pending?instType=SWAP&instId=${instId(sym)}&ordType=${types}`);
       found.push(...list.filter((algo) => String(algo.algoClOrdId ?? "").startsWith(demo.tag) && algo.algoClOrdId !== keep).map((algo) => ({ algoId: algo.algoId, instId: instId(sym) })));
     }
     return found;
   }
 
-  async function forget({ sym, demo, keep = null }) {
+  async function forget({ sym, demo, keep = null, kinds }) {
     if (!demo?.tag) return;
-    const mine = await pendingOf(sym, demo, keep).catch(() => []);
+    const mine = await pendingOf(sym, demo, keep, kinds).catch(() => []);
     if (mine.length) await okx(credentials, "POST", "/api/v5/trade/cancel-algos", mine).catch(() => {});
   }
 
@@ -570,11 +591,16 @@ async function demoTrader(credentials, preset, { lever = 1, limits = null, guard
     return true;
   }
 
-  /** 주식 추세: 50일선이 오르면 걸어 둔 손절도 올린다. 손절이 비는 틈이 없게 새 손절을 먼저 걸고 예전 것을 지운다. */
+  /**
+   * 롱 손절 올리기(주식 추세의 50일선, 코인 불타기 사다리). 손절이 비는 틈이 없게 새 손절을 먼저 걸고 예전 손절·익절 주문을 지운다.
+   * 거래소 추적 손절(move_order_stop)은 그대로 둔다.
+   */
   async function restop({ sym, demo, stop }) {
     const spec = await instrument(sym), id = `${demo.tag}s${Date.now().toString(36)}`;
     await okx(credentials, "POST", "/api/v5/trade/order-algo", { instId: instId(sym), tdMode: "isolated", side: "sell", ordType: "conditional", sz: demo.sz, reduceOnly: true, slTriggerPx: toStep(stop, spec.tickSz), slOrdPx: "-1", algoClOrdId: id, ...sideOf(1) });
-    await forget({ sym, demo, keep: id });
+    await forget({ sym, demo, keep: id, kinds: ["conditional,oco"] });
+    demo.stop = stop;
+    demo.guarded = true;
     return stop;
   }
 
@@ -660,6 +686,9 @@ export function desk(config, preset, guard = null) {
   return { active, creds, of, usable, summary, notes, guard, warns, checkpoint: null };
 }
 
+/** 주식과 자리를 같이 쓰는 스타일(기본·옛 공격)에서 코인이 쓰는 자리: 보유 + 불타기분 + 대기 지정가. */
+const coinSlots = (state) => (state.coin?.positions ?? []).reduce((sum, p) => sum + 1 + (p.adds?.length ?? 0), 0) + (state.coin?.pending?.length ?? 0);
+
 /** 키를 지운 계좌의 포지션·주문은 앱이 건드릴 수 없다. 끝난 것으로 적지 않고 장부에 남기며 알린다. */
 function noKey(d, acct, sym, what) {
   if (d.creds[acct]) return false;
@@ -710,7 +739,7 @@ export async function stockOrders(d, { exits, entries, keep = [], stopLines = {}
 /** 코인: 청산·취소 → 추적 손절·불타기 → 새 진입. 손절·익절·추적은 거래소에 걸어 두어 장중에 바로 처리되게 한다. */
 export async function coinOrders(d, result) {
   for (const x of result.exits) {
-    for (const [demo, label] of [[x.demo, `청산 ${x.sym}`], [x.added?.demo, `청산 ${x.sym} 불타기분`]]) {
+    for (const [demo, label] of [[x.demo, `청산 ${x.sym}`], ...(x.adds ?? []).map((a, k) => [a.demo, `청산 ${x.sym} 불타기분 ${k + 1}`])]) {
       if (!demo) continue;
       if (noKey(d, demo.acct ?? "demo", x.sym, "청산")) {
         (x.closeFailed = true), d.notes.set(x, { result: "failed", reason: "계좌 키 없음" });
@@ -719,7 +748,7 @@ export async function coinOrders(d, result) {
       const t = await d.usable(demo.acct);
       if (!(t && (await t.attempt(label, () => t.close({ ...x, demo }))))) (x.closeFailed = true), d.notes.set(x, failNote(t));
     }
-    if (!x.closeFailed) (x.settled = true), (x.demo || x.added?.demo) && (await d.checkpoint?.());
+    if (!x.closeFailed) (x.settled = true), legsOf(x).length && (await d.checkpoint?.());
   }
   for (const c of result.cancels) {
     // cancelFailed는 지난번 실패 표시일 수 있다(다시 시도하러 온 것). 이번 결과로 새로 적는다.
@@ -733,16 +762,23 @@ export async function coinOrders(d, result) {
     if (p.kind === "ictLong" && p.trailing && !p.demo.trail) {
       if (await t.attempt(`추적 손절 ${p.sym}`, () => t.trail({ ...p, distance: 3 * p.atr }).then(() => true))) (p.demo.trail = true), await d.checkpoint?.();
     }
+    const adds = p.adds ?? [];
     // 늦었거나 지난번에 끊긴 봉(noAdds)은 불타기도 내지 않는다. skipped를 적어 다음 봉에 뒤늦게 사지도 않는다(신호만 기록).
-    if (result.noAdds && p.added && !p.added.demo) p.added.skipped = true;
+    if (result.noAdds) for (const a of adds) if (!a.demo) a.skipped = true;
     // 불타기분: 시장가로 같은 크기를 더 사고, 손절은 지금 손절선, 추적 중이면 같은 폭으로 따로 건다. 노출이 늘어나므로 하루 손실 한도를 지킨다.
-    if (p.added && !p.added.demo && !p.added.skipped && (await t.underLossLimit())) {
-      const demo = await t.attempt(`불타기 ${p.sym}`, () => t.open({ sym: p.sym, dir: p.dir, price: p.added.price, sl: p.stop }));
-      if (demo) (p.added.demo = demo), await d.checkpoint?.();
+    for (const [k, a] of adds.entries()) {
+      if (a.demo || a.skipped || !(await t.underLossLimit())) continue;
+      const demo = await t.attempt(`불타기 ${p.sym} ${k + 1}번째`, () => t.open({ sym: p.sym, dir: p.dir, price: a.price, sl: p.stop }));
+      if (demo) (a.demo = demo), await d.checkpoint?.();
+    }
+    // 사다리 손절: 올린 바닥(floor)보다 낮게 걸린 다리의 거래소 손절을 올린다(추적 손절은 그대로).
+    for (const demo of legsOf(p).filter((leg) => p.floor > (leg.stop ?? -Infinity) * 1.0001)) {
+      if (await t.attempt(`손절 올림 ${p.sym} → ${fmt(p.floor)}`, () => t.restop({ sym: p.sym, demo, stop: p.floor }))) await d.checkpoint?.();
     }
     const distance = p.kind === "lshape" ? 4 * p.atr : 3 * p.atr;
-    if (p.added?.demo && !p.added.demo.trail && (p.kind === "lshape" || p.trailing)) {
-      if (await t.attempt(`추적 손절 ${p.sym} 불타기분`, () => t.trail({ ...p, demo: p.added.demo, distance }).then(() => true))) (p.added.demo.trail = true), await d.checkpoint?.();
+    for (const a of adds) {
+      if (!a.demo || a.demo.trail || !(p.kind === "lshape" || p.trailing)) continue;
+      if (await t.attempt(`추적 손절 ${p.sym} 불타기분`, () => t.trail({ ...p, demo: a.demo, distance }).then(() => true))) (a.demo.trail = true), await d.checkpoint?.();
     }
   }
   const t = (result.entries.length && d.active && (await d.usable(d.active))) || null;
@@ -822,11 +858,12 @@ export function holdingsOf(state, account = null) {
     const tp = p.tp ?? null; // 주식 IBS는 매도 지정가(1.6.9까지 연 포지션은 장부에 없어 null), 추세는 익절이 없어 null
     const acct = p.demo?.acct ?? null, pos = acct === "live" ? account?.positions.find((x) => x.instId === instId(p.sym)) : null;
     const mark = pos?.markPx ?? null;
-    return { sym: p.sym, market, strategy, acct, entry: p.entry, mark, pnlPct: mark && p.entry > 0 ? mark / p.entry - 1 : null, upl: pos ? pos.upl : null, stop: stop ?? null, tp, since };
+    return { sym: p.sym, market, strategy, acct, entry: p.entry, mark, pnlPct: mark && p.entry > 0 ? (p.dir ?? 1) * (mark / p.entry - 1) : null, upl: pos ? pos.upl : null, stop: stop ?? null, tp, since };
   };
   return [
     ...(state.positions ?? []).map((p) => row(p, "stock", STRATEGIES[p.kind]?.name ?? p.kind, p.demo?.stop, p.day)),
     ...(state.coin?.positions ?? []).map((p) => row(p, "coin", COIN_RULES[p.kind]?.name ?? p.kind, p.stop, new Date(p.opened * 1000).toISOString())),
+    ...(state.hedge?.open ? [row({ sym: HEDGE.sym, dir: -1, ...state.hedge.open }, "coin", `${HEDGE.name}(숏)`, state.hedge.open.demo?.stop, new Date(state.hedge.open.time * 1000).toISOString())] : []),
   ];
 }
 
@@ -876,7 +913,7 @@ function forceExits(result, closeOf) {
   if (stale.length) (result.cancels.push(...stale), (result.waiting = result.waiting.filter((c) => !c.cancelFailed)));
   for (const p of result.keep.filter((q) => q.pendingExit)) {
     const exit = closeOf(p) ?? p.entry;
-    result.exits.push({ ...p, exit, ret: (p.dir ?? 1) * (exit / p.entry - 1), ...(p.added ? { addRet: exit / p.added.price - 1 } : {}), why: `${p.pendingExit.why} · 지난번에 못 판 것을 다시 정리` });
+    result.exits.push({ ...p, exit, ret: (p.dir ?? 1) * (exit / p.entry - 1), ...addRetOf(p, exit), why: `${p.pendingExit.why} · 지난번에 못 판 것을 다시 정리` });
   }
   for (const list of ["keep", "holding", "adds"]) if (result[list]) result[list] = result[list].filter((p) => !p.pendingExit);
   return result;
@@ -959,7 +996,7 @@ async function exchangeOf(credentials) {
 }
 /** 실계좌 장부와 거래소 포지션(instId 목록)의 차이. 장부에만 있으면 거래소가 이미 정리했을 수 있고, 거래소에만 있으면 직접 매매했거나 장부가 놓친 것이다. */
 export function ledgerDiff(state, ids) {
-  const ledger = new Set([...(state.positions ?? []), ...(state.coin?.positions ?? [])].filter((p) => p.demo?.acct === "live" || p.added?.demo?.acct === "live").map((p) => instId(p.sym)));
+  const ledger = new Set([...(state.positions ?? []), ...(state.coin?.positions ?? []), ...(state.hedge?.open ? [{ sym: HEDGE.sym, ...state.hedge.open }] : [])].filter((p) => legsOf(p).some((leg) => leg.acct === "live")).map((p) => instId(p.sym)));
   const exchange = new Set(ids);
   return { ledger, exchange, onlyLedger: [...ledger].filter((id) => !exchange.has(id)).map(symOf), onlyExchange: [...exchange].filter((id) => !ledger.has(id)).map(symOf) };
 }
@@ -971,7 +1008,13 @@ export function ledgerDiff(state, ids) {
  * renderImage(svg) → PNG Buffer: 매수 신호 차트 사진용(없거나 실패하면 글만 보낸다).
  * 주식(미국장 마감 뒤 하루 한 번)과 코인(4시간봉 마감마다)은 같은 상태 파일을 쓰므로 한 줄로 차례차례 돌린다.
  */
-export function createScreener({ settings, loadState, saveState, broadcast, notifyLocal, renderImage }) {
+export function createScreener({ settings, loadState: readState, saveState, broadcast, notifyLocal, renderImage }) {
+  // 1.6.11까지의 장부는 코인 불타기를 하나(added)로 적었다. 읽을 때마다 사다리 목록(adds)으로 옮긴다.
+  const loadState = async () => {
+    const state = await readState();
+    migrateAdds(state?.coin);
+    return state;
+  };
   /** 매수 신호마다 차트 사진 하나. 그리다 실패한 건 빼고 보낸다. */
   async function charts(entries, draw) {
     const photos = [];
@@ -1018,8 +1061,8 @@ export function createScreener({ settings, loadState, saveState, broadcast, noti
     const row = (signal, action, rest) => ({ time: now, market, sym: signal.sym, strategy: nameOf(signal), action, ...rest });
     return [
       ...exits.map((x) => {
-        const note = d.notes.get(x), has = Boolean(x.demo?.sz || x.added?.demo?.sz);
-        return row(x, "exit", note ? { ...note, acct: x.demo?.acct ?? x.added?.demo?.acct ?? null } : has ? { result: "ordered", reason: "주문함", acct: x.demo?.acct ?? x.added.demo.acct, size: x.demo?.sz ?? x.added.demo.sz, price: x.exit } : { result: "skipped", reason: "걸린 주문 없음(신호만 기록)", acct: null, price: x.exit });
+        const note = d.notes.get(x), leg = legsOf(x).find((demo) => demo.sz);
+        return row(x, "exit", note ? { ...note, acct: legsOf(x)[0]?.acct ?? null } : leg ? { result: "ordered", reason: "주문함", acct: leg.acct, size: leg.sz, price: x.exit } : { result: "skipped", reason: "걸린 주문 없음(신호만 기록)", acct: null, price: x.exit });
       }),
       ...entries.map((e) => {
         if (e.demo) return row(e, "entry", { result: "ordered", reason: "주문함", acct: e.demo.acct, size: e.demo.sz, price: priceOf(e) });
@@ -1101,7 +1144,7 @@ export function createScreener({ settings, loadState, saveState, broadcast, noti
       };
       for (const [list, coin] of [[state.positions ?? [], false], [state.coin?.positions ?? [], true]]) {
         for (const p of [...list]) {
-          const demos = [p.demo, p.added?.demo].filter((x) => x?.sz);
+          const demos = legsOf(p).filter((x) => x?.sz);
           let all = demos.length > 0;
           try {
             for (const demo of demos) all &&= await gone(p.sym, demo);
@@ -1118,6 +1161,15 @@ export function createScreener({ settings, loadState, saveState, broadcast, noti
           state.history = [...(state.history ?? []), { ...row, entry: p.entry, exit, ret, why: "거래소 체결" }].slice(-300);
           lines.push(`🧹 ${acct === "live" ? "실계좌" : "모의"} ${p.sym} ${(coin ? COIN_RULES : STRATEGIES)[p.kind]?.name ?? p.kind} · 거래소 손절·익절로 정리됨 · ${fmt(exit)} (${pct(ret)}) · 장부에서 닫았습니다`);
         }
+      }
+      // 하락장 숏이 거래소 비상 손절로 닫혔으면 장부에서 닫는다(조건이 남아 있으면 다음 봉에 다시 연다).
+      const hedge = state.hedge?.open;
+      if (hedge?.demo?.sz && (await gone(HEDGE.sym, hedge.demo).catch(() => false))) {
+        const exit = await okx(d.creds[hedge.demo.acct ?? "demo"], "GET", `/api/v5/account/positions-history?instType=SWAP&instId=${instId(HEDGE.sym)}&limit=1`).then(([h]) => Number(h?.closeAvgPx), () => NaN);
+        const px = exit > 0 ? exit : hedge.demo.stop ?? hedge.entry, ret = -(px / hedge.entry - 1);
+        state.hedge = { ...state.hedge, open: null };
+        state.history = [...(state.history ?? []), { sym: HEDGE.sym, kind: "hedge", coin: true, day: new Date(hedge.time * 1000).toISOString(), exitDay: new Date().toISOString(), entry: hedge.entry, exit: px, ret, why: "거래소 체결" }].slice(-300);
+        lines.push(`🧹 ${hedge.demo.acct === "live" ? "실계좌" : "모의"} BTC ${HEDGE.name} · 거래소 손절로 정리됨 · ${fmt(px)} (${pct(ret)}) · 장부에서 닫았습니다`);
       }
       if (!lines.length) return;
       await saveState(state);
@@ -1168,10 +1220,70 @@ export function createScreener({ settings, loadState, saveState, broadcast, noti
     return diff;
   });
 
+  /**
+   * 하락장 숏(C) 한 봉. 조건이 서면 BTC를 자산의 hedge.size만큼 숏, 풀리면 정리한다. 주문 계좌는 새 진입과 같은 규칙(d.active)이고,
+   * 자동매매가 꺼져 있으면 장부(종이)로만 들고 간다. 주문이 실패하면 열지 않고 다음 봉에 다시 본다. 정리가 실패하면 들고 있다가 다시 정리한다.
+   * view가 없거나 늦은 봉(stale)이면 아무것도 바꾸지 않는다. btcLong: 코인 전략이 BTC 롱을 들고 있으면 넷 모드 상쇄를 피해 열지 않는다.
+   */
+  async function hedgeStep(d, state, view, preset, { now, hold, btcLong }) {
+    const h = { ...state.hedge }, lines = [], rows = [], history = [];
+    const row = (action, rest) => rows.push({ time: now, market: "coin", sym: HEDGE.sym, strategy: HEDGE.name, action, ...rest });
+    if (!view || view.stale) {
+      if (h.open || preset.hedge) lines.push(`⚠️ ${HEDGE.name}: BTC 긴 봉을 못 받아 이번 봉은 그대로 둡니다`);
+      return { hedge: h, lines, rows, history };
+    }
+    const want = Boolean(preset.hedge && view.want), open = h.open;
+    if (open && !want) {
+      const why = preset.hedge ? `BTC ${fmt(view.close)}가 200일선 ${fmt(view.ma)} 위이거나 200일선이 오름` : "스타일을 바꿈";
+      let done = true;
+      if (open.demo?.sz) {
+        const acct = open.demo.acct ?? "demo", t = noKey(d, acct, HEDGE.sym, "정리") ? null : await d.usable(acct);
+        done = Boolean(t && (await t.attempt(`${HEDGE.name} 정리 BTC ${open.demo.sz}계약`, () => t.close({ sym: HEDGE.sym, dir: -1, demo: open.demo }))));
+      }
+      const ret = -(view.close / open.entry - 1);
+      if (!done) {
+        lines.push(`⚠️ ${HEDGE.name} 정리 실패 · 다음 봉에 다시 정리합니다. OKX에서 확인하세요`);
+        row("exit", { result: "failed", reason: "정리 주문 실패", acct: open.demo.acct ?? null, price: view.close });
+        return { hedge: h, lines, rows, history };
+      }
+      h.open = null;
+      history.push({ sym: HEDGE.sym, kind: "hedge", coin: true, day: new Date(open.time * 1000).toISOString(), exitDay: new Date(view.time * 1000).toISOString(), entry: open.entry, exit: view.close, ret, why });
+      lines.push(`🐻 ${HEDGE.name} 정리 · BTC ${fmt(open.entry)} → ${fmt(view.close)} · ${pct(ret)} · ${why}`);
+      row("exit", open.demo?.sz ? { result: "ordered", reason: "주문함", acct: open.demo.acct, size: open.demo.sz, price: view.close } : { result: "skipped", reason: "걸린 주문 없음(신호만 기록)", acct: null, price: view.close });
+    } else if (!open && want) {
+      const size = preset.hedge.size, title = `${HEDGE.name} · BTC ${fmt(view.close)} · 자산의 ${Math.round(size * 100)}% · 200일선 ${fmt(view.ma)} 아래이고 내려가는 중`;
+      if (btcLong) {
+        lines.push(`⏸ ${title} · BTC 롱을 들고 있어 그 포지션이 끝난 뒤 엽니다`);
+        return { hedge: h, lines, rows, history };
+      }
+      if (d.active && hold) {
+        lines.push(`⏸ ${title} · ${hold}라 이번 봉엔 주문하지 않고 다음 봉에 다시 봅니다`);
+        row("entry", { result: "skipped", reason: hold, acct: d.active, price: view.close });
+        return { hedge: h, lines, rows, history };
+      }
+      let demo = null;
+      if (d.active) {
+        const t = await d.usable(d.active);
+        if (t && (await t.underLossLimit())) demo = await t.attempt(`${HEDGE.name} BTC`, () => t.open({ sym: HEDGE.sym, dir: -1, price: view.close, sl: view.close * (1 + HEDGE.emergencyStop), size, maxLever: HEDGE.lever }));
+        if (!demo) {
+          const note = t ? (t.blocked ? { result: "skipped", reason: t.blocked } : failNote(t)) : { result: "failed", reason: "계좌 연결 실패" };
+          lines.push(`⚠️ ${title} · 주문 못 함(${note.reason}) · 다음 봉에 다시 봅니다`);
+          row("entry", { ...note, acct: d.active, price: view.close });
+          return { hedge: h, lines, rows, history };
+        }
+        await d.checkpoint?.();
+      }
+      h.open = { entry: view.close, time: view.time, ...(demo ? { demo } : {}) };
+      lines.push(`🐻 ${title}${demo ? "" : " (신호만 기록)"}`);
+      row("entry", demo ? { result: "ordered", reason: "주문함", acct: demo.acct, size: demo.sz, price: view.close } : { result: "skipped", reason: "자동매매 꺼짐", acct: null, price: view.close });
+    } else if (open) lines.push(`🐻 ${HEDGE.name} 보유 · BTC ${fmt(open.entry)} → ${fmt(view.close)} (${pct(-(view.close / open.entry - 1))})`);
+    return { hedge: h, lines, rows, history };
+  }
+
   async function stocks({ manual }) {
     const config = await settings();
     const state = await loadState();
-    const preset = presetOf(config);
+    const base = presetOf(config);
     const now = Date.now();
     const spy = await loadDaily("SPY", now);
     const session = dayOf(spy.at(-1).time);
@@ -1183,13 +1295,19 @@ export function createScreener({ settings, loadState, saveState, broadcast, noti
       await saveState({ ...state, lastDay: session, lastRun: now, positions: [] });
       return { fresh: true, session, started: true };
     }
+    // VIX 확대(B): 전날 VIX 종가가 기준을 넘으면 오늘 주식 진입 비중을 키운다. 못 읽으면 평소 비중.
+    let vix = null;
+    if (base.vix) vix = await loadDaily("^VIX", now).then((bars) => vixBefore(bars, session), () => null);
+    const boost = base.vix && vix > base.vix.above ? base.vix.mult : 1;
+    const preset = boost > 1 ? { ...base, size: base.size * boost } : base;
+    const vixLine = base.vix ? (vix === null ? "⚠️ VIX를 못 읽어 평소 비중으로 삽니다" : `🌡 전날 VIX ${vix.toFixed(1)}${boost > 1 ? ` > ${base.vix.above} · 오늘 주식 진입 ${boost}배(자산의 ${Math.round(preset.size * 100)}%)` : ` (${base.vix.above} 넘으면 주식 진입 ${base.vix.mult}배)`}`) : null;
     const guard = await guardOf(config, state, now), d = desk(config, preset, guard);
     if (!manual) await closedSync(d, state);
     const taken = preset.coin ? 0 : coinSlots(state);
     const [{ series, failed }, prices] = await Promise.all([loadAll(now), okxPrices()]);
     const result = forceExits(evaluate(series, state.positions ?? [], preset, session, taken), (p) => series[p.sym]?.at(-1)?.close);
     // 지금 확인(manual)은 주문 없이 미리보기만. 주문은 자동 확인만 낸다.
-    if (manual || !fresh || !state.lastDay) return { fresh: false, session, preview: formatReport({ session, result, preset, prices, taken, account: await account(config), auto: Boolean(desk(config, preset).active) }), failed };
+    if (manual || !fresh || !state.lastDay) return { fresh: false, session, preview: [formatReport({ session, result, preset, prices, taken, account: await account(config), auto: Boolean(desk(config, preset).active) }), vixLine].filter(Boolean).join("\n"), failed };
 
     const stopLines = Object.fromEntries(result.holding.filter((h) => h.stopLine).map((h) => [h.sym, h.stopLine]));
     const lateHours = (now / 1000 - (spy.at(-1).time + 6.5 * 3600)) / 3600; // 일봉 시각은 09:30 개장, 정규장은 6시간 30분
@@ -1214,6 +1332,7 @@ export function createScreener({ settings, loadState, saveState, broadcast, noti
     const rows = journalRows(d, { now, market: "stock", nameOf: (s) => STRATEGIES[s.kind].name, priceOf: (e) => prices[e.sym] ?? e.price, entries: result.entries, skipped: result.skipped, exits: result.exits, hold: late ? "늦은 신호" : cut ? "주문 끊김" : null });
     const outcome = verdict(d.active, rows, demo?.lines);
     let report = `${outcome ? `${outcome.line}\n` : ""}${formatReport({ session, result, preset, prices, demo, taken, account: await account(config), auto: Boolean(d.active) })}`;
+    if (vixLine) report += `\n${vixLine}`;
     if (cut && result.entries.length && d.active) report += "\n⚠️ 이 마감의 주문 처리가 지난번에 중간에 끊겨, 중복 주문을 막으려고 새 매수는 건너뜁니다. OKX에서 확인하세요.";
     if (late && result.entries.length && d.active) report += `\n⏰ 마감 뒤 ${Math.floor(lateHours)}시간이 지나 새 매수 주문은 내지 않았습니다(신호만 기록). PC가 잠들어 있었을 수 있습니다.`;
     const unsold = unsoldOf(result.exits);
@@ -1248,12 +1367,17 @@ export function createScreener({ settings, loadState, saveState, broadcast, noti
     const preset = presetOf(config);
     const { series, failed } = await loadCoins(now);
     if (!series.BTC) throw new Error("BTC 4시간봉을 받지 못했습니다");
+    // 하락장 숏(C): 1200봉 평균에 봉이 더 필요해 BTC만 따로 길게 받는다. 못 받으면 이번 봉은 숏을 그대로 둔다(열지도 닫지도 않음).
+    const hedgeView = preset.hedge || state.hedge?.open ? hedgeWant(await loadCoin(HEDGE.sym, now, HEDGE.bars).catch(() => null)) : null;
+    if (hedgeView && hedgeView.time !== series.BTC.at(-1).time) hedgeView.stale = true;
+    const shorting = Boolean(state.hedge?.open || (preset.hedge && hedgeView?.want));
     const shared = !preset.coin, coinPreset = preset.coin ? { ...preset, ...preset.coin } : preset;
     const guard = await guardOf(config, state, now), d = desk(config, coinPreset, guard);
     if (!manual) await closedSync(d, state);
-    const result = forceExits(evaluateCoins(series, book, coinPreset.max, shared ? state.positions?.length ?? 0 : 0, coinPreset.pyramid ?? 0, manual ? null : await pendingSync(d, book.pending)), (p) => series[p.sym]?.at(-1)?.close);
-    const used = () => (shared ? state.positions?.length ?? 0 : 0) + result.keep.length + result.keep.filter((p) => p.added).length + result.waiting.length + result.entries.length;
-    if (manual || !fresh || !book.lastBar) return { fresh: false, lastBar, preview: formatCoinReport(result, used(), preset, await account(config), Boolean(desk(config, coinPreset).active)), failed };
+    const result = forceExits(evaluateCoins(series, { ...book, hedge: shorting }, coinPreset.max, shared ? state.positions?.length ?? 0 : 0, coinPreset.ladder ?? null, manual ? null : await pendingSync(d, book.pending)), (p) => series[p.sym]?.at(-1)?.close);
+    const used = () => (shared ? state.positions?.length ?? 0 : 0) + result.keep.reduce((sum, p) => sum + 1 + (p.adds?.length ?? 0), 0) + result.waiting.length + result.entries.length;
+    const hedgeNote = () => (state.hedge?.open ? `🐻 ${HEDGE.name} 보유 · BTC 진입 ${fmt(state.hedge.open.entry)}${hedgeView ? ` → ${fmt(hedgeView.close)} (${pct(-(hedgeView.close / state.hedge.open.entry - 1))})` : ""}` : preset.hedge && hedgeView ? `🐻 ${HEDGE.name}: ${hedgeView.want ? "조건 충족" : `대기(BTC ${fmt(hedgeView.close)} · 200일선 ${fmt(hedgeView.ma)})`}` : null);
+    if (manual || !fresh || !book.lastBar) return { fresh: false, lastBar, preview: [formatCoinReport(result, used(), preset, await account(config), Boolean(desk(config, coinPreset).active)), hedgeNote()].filter(Boolean).join("\n"), failed };
 
     const lateHours = (now / 1000 - (result.last + BAR)) / 3600;
     const late = lateHours > LATE.coinHours;
@@ -1266,7 +1390,7 @@ export function createScreener({ settings, loadState, saveState, broadcast, noti
       return {
         positions: [...result.keep, ...unsold.map(unexit), ...opened.filter((p) => p.cancel === undefined)],
         pending: [...result.waiting, ...result.cancels.filter((c) => c.cancelFailed || !c.settled).map(({ settled, ...c }) => ({ ...c, cancelFailed: true })), ...opened.filter((p) => p.cancel !== undefined)],
-        history: [...(state.history ?? []), ...result.exits.filter((x) => !unsold.includes(x)).map((x) => ({ sym: x.sym, kind: x.kind, coin: true, day: new Date(x.opened * 1000).toISOString(), exitDay: new Date(x.lastBar * 1000).toISOString(), entry: x.entry, exit: x.exit, ret: x.ret, ...(x.added ? { addRet: x.addRet } : {}), why: x.why }))].slice(-300),
+        history: [...(state.history ?? []), ...result.exits.filter((x) => !unsold.includes(x)).map((x) => ({ sym: x.sym, kind: x.kind, coin: true, day: new Date(x.opened * 1000).toISOString(), exitDay: new Date(x.lastBar * 1000).toISOString(), entry: x.entry, exit: x.exit, ret: x.ret, ...(x.adds?.length ? { addRet: x.addRet, adds: x.adds.length } : {}), why: x.why }))].slice(-300),
       };
     };
     // 주문이 성공할 때마다 장부를 저장한다(봉 시각 lastBar는 그대로). 끊기면 다음에 같은 봉을 다시 보되 주문 정보는 남아 있다.
@@ -1275,9 +1399,12 @@ export function createScreener({ settings, loadState, saveState, broadcast, noti
       return Promise.resolve(saveState({ ...state, ordering, coin: { ...book, ...rest }, history })).catch((error) => console.error("장부 중간 저장:", error?.message ?? error));
     };
     const demo = await coinOrders(d, late || cut ? { ...result, entries: [], noAdds: true } : { ...result, entries: await gate(d, state, config, result.entries) }).then(() => cancelledFills(d, result)).then(() => d.summary(), (error) => ({ lines: [`자동매매 오류: ${error.message}`] }));
+    const hedged = await hedgeStep(d, state, hedgeView, preset, { now, hold: late ? "늦은 신호" : cut ? "주문 끊김" : null, btcLong: [...result.keep, ...result.waiting, ...result.entries].some((p) => p.sym === HEDGE.sym && p.dir > 0) })
+      .catch((error) => ({ hedge: state.hedge, lines: [`⚠️ ${HEDGE.name} 처리 오류: ${error.message}`], rows: [], history: [] }));
     const { history, ...rest } = ledger(true), unsold = unsoldOf(result.exits);
     const coin = { lastBar: result.last, ...rest };
     let report = formatCoinReport(result, used(), preset, await account(config), Boolean(d.active));
+    if (hedged.lines.length) report += `\n${hedged.lines.join("\n")}`;
     if (demo) report += `\n${demo.lines.join("\n")}`;
     const held = result.entries.length + result.adds.length; // 건너뛴 새 진입·불타기
     if (cut && held && d.active) report += "\n⚠️ 이 봉의 주문 처리가 지난번에 중간에 끊겨, 중복 주문을 막으려고 새 진입·불타기는 건너뜁니다. OKX에서 확인하세요.";
@@ -1286,17 +1413,17 @@ export function createScreener({ settings, loadState, saveState, broadcast, noti
     const uncancelled = result.cancels.filter((c) => c.cancelFailed || !c.settled);
     if (uncancelled.length) report += `\n⚠️ 지정가 취소 실패: ${uncancelled.map((c) => c.sym).join(", ")}. 대기 목록에 남겨 두고 다음 봉에 다시 취소합니다. OKX에서 확인하세요.`;
     if (failed.length) report += `\n4시간봉을 못 받은 코인: ${failed.join(", ")}`;
-    const happened = result.exits.length + result.fills.length + result.cancels.length + result.entries.length;
-    const rows = journalRows(d, { now, market: "coin", nameOf: (s) => COIN_RULES[s.kind]?.name ?? s.kind, priceOf: (e) => e.entry, entries: result.entries, skipped: result.skipped, exits: result.exits, hold: late ? "늦은 신호" : cut ? "주문 끊김" : null });
+    const happened = result.exits.length + result.fills.length + result.cancels.length + result.entries.length + hedged.rows.length;
+    const rows = [...journalRows(d, { now, market: "coin", nameOf: (s) => COIN_RULES[s.kind]?.name ?? s.kind, priceOf: (e) => e.entry, entries: result.entries, skipped: result.skipped, exits: result.exits, hold: late ? "늦은 신호" : cut ? "주문 끊김" : null }), ...hedged.rows];
     const outcome = verdict(d.active, rows, demo?.lines, !happened && !rows.length);
     if (outcome) report = `${outcome.line}\n${report}`;
     coin.lastReport = report;
     const journal = journalOf(state, rows);
-    await saveState(withGuard({ ...state, coin, history, journal }, guard));
+    await saveState(withGuard({ ...state, coin, history: [...history, ...hedged.history].slice(-300), journal, hedge: hedged.hedge }, guard));
     await tellGuard(guard);
     // 4시간마다 오므로 새 일이 있거나 직접 확인할 것이 있을 때만 알린다.
     if (!happened && !outcome?.warn) return { fresh: true, lastBar, report };
-    const title = `ChartDesk 코인 신호 · ${outcome?.warn ? "⚠️ " : ""}진입 ${result.entries.length} 청산 ${result.exits.length}`;
+    const title = `ChartDesk 코인 신호 · ${outcome?.warn ? "⚠️ " : ""}진입 ${result.entries.length} 청산 ${result.exits.length}${!state.hedge?.open && hedged.hedge.open ? ` · ${HEDGE.name} 진입` : state.hedge?.open && !hedged.hedge.open ? ` · ${HEDGE.name} 정리` : ""}`;
     const sent = await broadcast(title, report, charts(result.entries, (e) => coinChartSvg(e, series[e.sym])));
     notifyLocal?.(title, [...result.entries.map((e) => `${e.dir > 0 ? "롱" : "숏"} ${e.sym}`), ...result.exits.map((x) => `청산 ${x.sym}`)].join(" · ") || "체결·취소 소식");
     return { fresh: true, lastBar, report, sent };
@@ -1312,8 +1439,8 @@ export function createScreener({ settings, loadState, saveState, broadcast, noti
     const preset = presetOf(config), coinPreset = preset.coin ? { ...preset, ...preset.coin } : preset;
     const minutes = {};
     for (const sym of syms) minutes[sym] = (await loadMinutes(sym).catch(() => [])).filter((m) => m.time >= book.lastBar + BAR);
-    const free = coinPreset.max - (preset.coin ? 0 : state.positions?.length ?? 0) - book.positions.length - book.positions.filter((p) => p.added).length - (book.pending?.length ?? 0);
-    const { alerts, adds } = watchCoins(book, minutes, { pyramid: coinPreset.pyramid ?? 0, free });
+    const free = coinPreset.max - (preset.coin ? 0 : state.positions?.length ?? 0) - book.positions.reduce((sum, p) => sum + 1 + (p.adds?.length ?? 0), 0) - (book.pending?.length ?? 0);
+    const { alerts, adds } = watchCoins(book, minutes, { ladder: coinPreset.ladder ?? null, free });
     if (!alerts.length) return;
     let lines = alerts, guard = null;
     if (adds.length) {
@@ -1370,7 +1497,8 @@ export function createScreener({ settings, loadState, saveState, broadcast, noti
       if (p.demo?.acct === "live") labels[instId(p.sym)] = name;
       else paper.push({ sym: p.sym, name });
     }
-    for (const p of state.coin?.positions ?? []) if (p.demo?.acct === "live") labels[instId(p.sym)] = `코인 ${COIN_RULES[p.kind]?.name ?? p.kind}`;
+    for (const p of state.coin?.positions ?? []) if (legsOf(p).some((leg) => leg.acct === "live")) labels[instId(p.sym)] = `코인 ${COIN_RULES[p.kind]?.name ?? p.kind}${p.adds?.length ? ` +불타기 ${p.adds.length}` : ""}`;
+    if (state.hedge?.open?.demo?.acct === "live") labels[instId(HEDGE.sym)] = HEDGE.name;
     const today = await realizedToday(creds, now).catch(() => null);
     const lines = briefing(account, { labels, paper, today, total: state.fills?.live?.total ?? null });
     if (!force && state.quietDay) lines.push(`💤 주식 ${state.quietDay} 미국장 마감: 신호 없음`);
@@ -1385,7 +1513,8 @@ export function createScreener({ settings, loadState, saveState, broadcast, noti
     const t = await desk(config, presetOf(config), guard).of("live");
     const guarded = [
       ...(state.positions ?? []).map((p) => ({ sym: p.sym, demo: p.demo, what: p.kind === "ibs" ? "매도 지정가" : "손절" })),
-      ...(state.coin?.positions ?? []).flatMap((p) => [{ sym: p.sym, demo: p.demo, what: "손절" }, { sym: `${p.sym} 불타기분`, id: p.sym, demo: p.added?.demo, what: "손절" }]),
+      ...(state.coin?.positions ?? []).flatMap((p) => [{ sym: p.sym, demo: p.demo, what: "손절" }, ...(p.adds ?? []).map((a, k) => ({ sym: `${p.sym} 불타기분 ${k + 1}`, id: p.sym, demo: a.demo, what: "손절" }))]),
+      ...(state.hedge?.open ? [{ sym: `BTC ${HEDGE.name}`, id: HEDGE.sym, demo: state.hedge.open.demo, what: "비상 손절" }] : []),
     ].filter((g) => g.demo?.acct === "live" && exchange.has(instId(g.id ?? g.sym)));
     if (t.failed) lines.push(`🛡 보호 주문 조회 실패: ${t.lines[0]}`);
     else if (guarded.length) {
@@ -1425,9 +1554,11 @@ export function createScreener({ settings, loadState, saveState, broadcast, noti
       if (await t.attempt(`정리 ${p.sym}`, () => t.close({ sym: p.sym, dir: 1, demo: p.demo }))) delete p.demo;
     }
     for (const p of state.coin?.positions ?? []) {
-      if (p.added?.demo?.acct === "live" && (await t.attempt(`정리 ${p.sym} 불타기분`, () => t.close({ ...p, demo: p.added.demo })))) delete p.added.demo;
+      for (const a of p.adds ?? []) if (a.demo?.acct === "live" && (await t.attempt(`정리 ${p.sym} 불타기분`, () => t.close({ ...p, demo: a.demo })))) delete a.demo;
       if (mine(p) && (await t.attempt(`정리 ${p.sym}`, () => t.close(p)))) delete p.demo;
     }
+    const hedge = state.hedge?.open;
+    if (mine(hedge ?? {}) && (await t.attempt(`정리 BTC ${HEDGE.name}`, () => t.close({ sym: HEDGE.sym, dir: -1, demo: hedge.demo })))) delete hedge.demo;
     for (const c of (state.coin?.pending ?? []).filter(mine)) {
       if (await t.attempt(`지정가 취소 ${c.sym}`, () => t.cancel(c))) delete c.demo;
     }
