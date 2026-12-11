@@ -325,6 +325,20 @@ export function coinChartSvg(e, bars) {
   return signalChartSvg({ title: `🟢 ${e.sym} ${rule.name} · 4시간봉`, subtitle, note: "점선은 백테스트 평균으로 그린 예상 경로일 뿐 가격 예측이 아닙니다.", bars, levels, paths });
 }
 
+/** 불타기 차트(SVG, 4시간봉): 첫 진입가, 지금까지 산 단계, 올라간 손절, 다음 불타기 가격. */
+export function ladderChartSvg(p, bars, ladder) {
+  const n = p.adds.length, next = nextLevel(p, ladder);
+  const levels = [
+    { price: p.entry, label: "첫 진입", color: "#26a69a" },
+    ...p.adds.map((a, k) => ({ price: a.price, label: `불타기 ${k + 1}`, color: "#4f8ff7" })),
+    { price: p.stop, label: "손절", color: "#ef5350" },
+  ];
+  if (next !== null) levels.push({ price: next, label: "다음 불타기", color: "#f0b429", dash: true });
+  if (p.tp) levels.push({ price: p.tp, label: "절반 익절", color: "#9aa3b5", dash: true });
+  const subtitle = `첫 진입 ${fmtPrice(p.entry)} → 불타기 ${p.adds.map((a) => fmtPrice(a.price)).join(" · ")} · 손절 ${fmtPrice(p.stop)}${next === null ? " · 단계 끝" : ` · 다음 ${fmtPrice(next)}`}`;
+  return signalChartSvg({ title: `➕ ${p.sym} ${COIN_RULES[p.kind].name} 불타기 ${n}번째 · 4시간봉`, subtitle, note: "같은 크기로 더 샀습니다. 손절선 아래로 내려오면 전부 정리됩니다.", bars, levels, ahead: 6 });
+}
+
 export function formatCoinReport(result, used, preset, account = null, auto = false) {
   const share = preset.coin?.size ?? preset.size, extra = account?.equity > 0 ? ` (${usdt(account.equity * share)} USDT)` : "";
   const ladder = preset.coin?.ladder ?? null, addAt = (p) => (nextLevel(p, ladder) === null ? "" : ` · ${fmt(nextLevel(p, ladder))} 닿으면 불타기`);

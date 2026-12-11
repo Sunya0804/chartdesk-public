@@ -1,8 +1,8 @@
 // 자동매매 스타일: 안정형(VIX 확대 + 하락장 숏), 공격형(+ 불타기 사다리). 실제 OKX·야후·바이낸스로 나가지 않는다.
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { BAR, evaluateCoins, migrateAdds, openFromEntry, watchCoins } from '../screener-coins.mjs';
-import { breakerLimit, coinOrders, createScreener, dayOf, desk, exposureOf, hedgeWant, HEDGE, PRESETS, presetOf, vixBefore } from '../screener.mjs';
+import { BAR, evaluateCoins, ladderChartSvg, migrateAdds, openFromEntry, watchCoins } from '../screener-coins.mjs';
+import { breakerLimit, coinOrders, createScreener, dayOf, desk, exposureOf, hedgeChartSvg, hedgeWant, HEDGE, PRESETS, presetOf, vixBefore } from '../screener.mjs';
 
 const DAY = 86400;
 const LADDER = PRESETS.attack.coin.ladder;
@@ -175,4 +175,27 @@ test('VIX 확대: 전날 VIX가 28을 넘으면 그날 주식 진입 금액을 2
 	assert.equal(buys.length, 1);
 	assert.equal(buys[0].body.sz, lots(1000 * 0.2, 319)); // 자산 1000의 20% (평소 10%)
 	assert.match(box.sent.find((m) => /주식/.test(m.title)).body, /전날 VIX 35\.0 > 28 · 오늘 주식 진입 2배/);
+});
+
+test('하락장 숏 차트: 4시간봉을 일봉으로 묶고 200일선·진입가·비상 손절을 그린다(정리 땐 비상 손절 없음)', () => {
+	const bars = coinBars(1500, (i, bar) => { bar.close = 200 - i / 10; bar.high = bar.close + 1; bar.low = bar.close - 1; });
+	const svg = hedgeChartSvg({ entry: 60 }, bars);
+	assert.equal((svg.match(/<line x1="[^"]+" x2="[^"]+" y1="[^"]+" y2="[^"]+" stroke="#(26a69a|ef5350)" stroke-width="1.2"/g) ?? []).length, 120);
+	assert.match(svg, /숏 진입/);
+	assert.match(svg, /비상 손절/);
+	assert.match(svg, /<polyline [^>]*stroke="#f0b429"/);
+	const closed = hedgeChartSvg({ entry: 60 }, bars, { exit: 55, why: '200일선 위' });
+	assert.match(closed, /정리 55/);
+	assert.doesNotMatch(closed, /비상 손절/);
+});
+
+test('불타기 차트: 첫 진입·단계별 추가가·올린 손절·다음 단계를 그리고, 마지막 단계면 다음 단계가 없다', () => {
+	const bars = coinBars(80, (i, bar) => { bar.close = 100 + i / 4; bar.high = bar.close + 1; bar.low = bar.close - 1; });
+	const p = { sym: 'SOL', kind: 'lshape', dir: 1, entry: 100, atr: 2, stop: 100, adds: [{ price: 103, time: 0 }] };
+	const svg = ladderChartSvg(p, bars, LADDER);
+	for (const label of ['첫 진입', '불타기 1', '손절', '다음 불타기', 'SOL ㄴ자 불타기 1번째']) assert.match(svg, new RegExp(label));
+	assert.match(svg, /다음 106/);
+	const done = ladderChartSvg({ ...p, stop: 106, adds: [{ price: 103 }, { price: 106 }, { price: 109 }] }, bars, LADDER);
+	assert.doesNotMatch(done, /다음 불타기/);
+	assert.match(done, /단계 끝/);
 });

@@ -6,7 +6,7 @@
 import { createHmac } from "node:crypto";
 import { fmtPrice, signalChartSvg } from "./signal-chart.mjs";
 import { closedPositions, createWeekly } from "./screener-weekly.mjs";
-import { BAR, COINS, COIN_RULES, ICT_COINS, addRetOf, amountLine, atrOf, coinChartSvg, evaluateCoins, formatCoinReport, legsOf, loadCoin, loadMinutes, migrateAdds, openFromEntry, watchCoins } from "./screener-coins.mjs";
+import { BAR, COINS, COIN_RULES, ICT_COINS, addRetOf, amountLine, atrOf, coinChartSvg, ladderChartSvg, evaluateCoins, formatCoinReport, legsOf, loadCoin, loadMinutes, migrateAdds, openFromEntry, watchCoins } from "./screener-coins.mjs";
 
 export const SECTORS = {
   반도체: ["NVDA", "AMD", "AVGO", "TSM", "MU", "QCOM", "INTC", "AMAT", "LRCX", "ASML"],
@@ -123,6 +123,22 @@ export function hedgeWant(bars) {
   if (!bars || bars.length < HEDGE.ma + HEDGE.slope) return null;
   const ma = sma(bars.map((bar) => bar.close), HEDGE.ma), i = bars.length - 1;
   return { want: ma[i] < ma[i - HEDGE.slope] && bars[i].close < ma[i], close: bars[i].close, ma: ma[i], time: bars[i].time };
+}
+/** 하락장 숏 차트(SVG): BTC 4시간봉을 일봉으로 묶어 최근 120일 + 200일선(4시간봉 SMA1200을 그날 마지막 봉에서 읽음) + 진입가·비상 손절. */
+export function hedgeChartSvg(open, bars, closing = null) {
+  const ma = sma(bars.map((bar) => bar.close), HEDGE.ma), days = [], line = [];
+  bars.forEach((bar, i) => {
+    const day = Math.floor(bar.time / 86_400), d = days.at(-1);
+    if (d?.day === day) Object.assign(d, { high: Math.max(d.high, bar.high), low: Math.min(d.low, bar.low), close: bar.close });
+    else days.push({ day, open: bar.open, high: bar.high, low: bar.low, close: bar.close });
+    line[days.length - 1] = ma[i] ?? null;
+  });
+  const levels = [{ price: open.entry, label: "숏 진입", color: "#ef5350" }, { price: ma.at(-1), label: "200일선", color: "#f0b429", dash: true }];
+  if (!closing) levels.push({ price: open.entry * (1 + HEDGE.emergencyStop), label: "비상 손절", color: "#9aa3b5", dash: true });
+  const subtitle = closing
+    ? `정리 ${fmtPrice(closing.exit)} · ${closing.why}`
+    : `BTC가 200일선 아래이고 200일선이 20일 전보다 낮음 → 자산의 일부로 BTC 숏 · 조건이 끝나면 정리`;
+  return signalChartSvg({ title: `🐻 BTC ${HEDGE.name}${closing ? " 정리" : ""} · 일봉`, subtitle, note: "노란 선이 200일선입니다. 숏은 BTC가 내려야 이익입니다.", bars: days, levels, lines: [{ color: "#f0b429", values: line }], show: 120, ahead: 4 });
 }
 /** 신호일(session) 전 거래일의 VIX 종가(백테스트와 같은 '전날 종가'). 없으면 null. */
 export const vixBefore = (bars, session) => bars.filter((bar) => dayOf(bar.time) < session).at(-1)?.close ?? null;
@@ -1015,12 +1031,14 @@ export function createScreener({ settings, loadState: readState, saveState, broa
     migrateAdds(state?.coin);
     return state;
   };
+  /** 불타기한 포지션마다 차트 한 장. bars(sym)는 4시간봉(또는 그 Promise). */
+  const addPhotos = (adds, bars) => charts(adds, async (p) => ladderChartSvg(p, await bars(p.sym), presetOf(await settings()).coin?.ladder ?? null), (p) => `${p.sym} 불타기 ${p.adds.length}번째 차트`);
   /** 매수 신호마다 차트 사진 하나. 그리다 실패한 건 빼고 보낸다. */
-  async function charts(entries, draw) {
+  async function charts(entries, draw, caption = (e) => `${e.sym} 매수 신호 차트 · 점선은 예상 경로(보장 아님)`) {
     const photos = [];
     for (const e of renderImage ? entries : []) {
       try {
-        photos.push({ caption: `${e.sym} 매수 신호 차트 · 점선은 예상 경로(보장 아님)`, png: await renderImage(draw(e)) });
+        photos.push({ caption: caption(e), png: await renderImage(await draw(e)) });
       } catch (error) {
         console.error("차트 그림:", error?.message ?? error);
       }
@@ -1368,7 +1386,8 @@ export function createScreener({ settings, loadState: readState, saveState, broa
     const { series, failed } = await loadCoins(now);
     if (!series.BTC) throw new Error("BTC 4시간봉을 받지 못했습니다");
     // 하락장 숏(C): 1200봉 평균에 봉이 더 필요해 BTC만 따로 길게 받는다. 못 받으면 이번 봉은 숏을 그대로 둔다(열지도 닫지도 않음).
-    const hedgeView = preset.hedge || state.hedge?.open ? hedgeWant(await loadCoin(HEDGE.sym, now, HEDGE.bars).catch(() => null)) : null;
+    const hedgeBars = preset.hedge || state.hedge?.open ? await loadCoin(HEDGE.sym, now, HEDGE.bars).catch(() => null) : null;
+    const hedgeView = hedgeWant(hedgeBars);
     if (hedgeView && hedgeView.time !== series.BTC.at(-1).time) hedgeView.stale = true;
     const shorting = Boolean(state.hedge?.open || (preset.hedge && hedgeView?.want));
     const shared = !preset.coin, coinPreset = preset.coin ? { ...preset, ...preset.coin } : preset;
@@ -1424,7 +1443,18 @@ export function createScreener({ settings, loadState: readState, saveState, broa
     // 4시간마다 오므로 새 일이 있거나 직접 확인할 것이 있을 때만 알린다.
     if (!happened && !outcome?.warn) return { fresh: true, lastBar, report };
     const title = `ChartDesk 코인 신호 · ${outcome?.warn ? "⚠️ " : ""}진입 ${result.entries.length} 청산 ${result.exits.length}${!state.hedge?.open && hedged.hedge.open ? ` · ${HEDGE.name} 진입` : state.hedge?.open && !hedged.hedge.open ? ` · ${HEDGE.name} 정리` : ""}`;
-    const sent = await broadcast(title, report, charts(result.entries, (e) => coinChartSvg(e, series[e.sym])));
+    // 하락장 숏을 새로 열거나 정리한 봉이면 그 차트도 한 장 붙인다.
+    const hedgePhoto = async () => {
+      const opened = !state.hedge?.open && hedged.hedge.open, closed = hedged.history[0];
+      if (!renderImage || !hedgeBars || !(opened || closed)) return [];
+      try {
+        return [{ caption: `BTC ${HEDGE.name} ${opened ? "진입" : "정리"} 차트`, png: await renderImage(hedgeChartSvg(opened || state.hedge.open, hedgeBars, closed)) }];
+      } catch (error) {
+        console.error("차트 그림:", error?.message ?? error);
+        return [];
+      }
+    };
+    const sent = await broadcast(title, report, Promise.all([charts(result.entries, (e) => coinChartSvg(e, series[e.sym])), addPhotos(result.adds, (sym) => series[sym]), hedgePhoto()]).then((all) => all.flat()));
     notifyLocal?.(title, [...result.entries.map((e) => `${e.dir > 0 ? "롱" : "숏"} ${e.sym}`), ...result.exits.map((x) => `청산 ${x.sym}`)].join(" · ") || "체결·취소 소식");
     return { fresh: true, lastBar, report, sent };
   }
@@ -1452,7 +1482,7 @@ export function createScreener({ settings, loadState: readState, saveState, broa
     await saveState(withGuard({ ...state, coin: book }, guard));
     await tellGuard(guard);
     const title = `ChartDesk 코인 가격 도달 · ${alerts.length}건`;
-    await broadcast(title, lines.join("\n"));
+    await broadcast(title, lines.join("\n"), addPhotos(adds, (sym) => loadCoin(sym, Date.now())));
     notifyLocal?.(title, alerts.join(" · "));
   }
 

@@ -9,12 +9,14 @@ export const fmtPrice = (v) => (v >= 1000 ? v.toLocaleString("en-US", { maximumF
  * levels: [{ price, label, color, dash?, to? }] — to가 있으면 price~to 사이를 옅게 칠한다(매수 가격대 등).
  * paths: [{ color, label, points: [[봉 뒤 몇 칸, 가격], …] }] — 마지막 종가에서 시작하는 예상 경로.
  * ahead: 오른쪽에 비워 둘 봉 칸 수.
+ * lines: [{ color, values }] — bars와 같은 길이의 값(이동평균 등)을 캔들 위에 선으로 그린다. null인 칸은 건너뛴다.
  */
-export function signalChartSvg({ title, subtitle = "", note = "", bars, levels = [], paths = [], show = 60, ahead = 30, width = 1080, height = 640 }) {
+export function signalChartSvg({ title, subtitle = "", note = "", bars, levels = [], paths = [], lines = [], show = 60, ahead = 30, width = 1080, height = 640 }) {
   const shown = bars.slice(-show);
   const top = 70, bottom = height - 46, left = 14, right = width - 150;
   const slots = shown.length + ahead, step = (right - left) / slots, body = Math.max(1, step * 0.62);
-  const prices = [...shown.flatMap((b) => [b.high, b.low]), ...levels.flatMap((l) => [l.price, l.to ?? l.price]), ...paths.flatMap((p) => p.points.map(([, v]) => v))];
+  const overlays = lines.map((l) => ({ ...l, values: l.values.slice(-show) }));
+  const prices = [...shown.flatMap((b) => [b.high, b.low]), ...overlays.flatMap((l) => l.values.filter((v) => v != null)), ...levels.flatMap((l) => [l.price, l.to ?? l.price]), ...paths.flatMap((p) => p.points.map(([, v]) => v))];
   let lo = Math.min(...prices), hi = Math.max(...prices);
   const pad = (hi - lo) * 0.06 || hi * 0.01;
   lo -= pad;
@@ -31,7 +33,7 @@ export function signalChartSvg({ title, subtitle = "", note = "", bars, levels =
   }
   // 신호 봉 이후(미래) 영역
   out.push(`<rect x="${(x(last) + step / 2).toFixed(1)}" y="${top}" width="${(right - x(last) - step / 2).toFixed(1)}" height="${bottom - top}" fill="#121826"/>`);
-  out.push(`<text x="${(x(last) + step).toFixed(1)}" y="${top + 18}" fill="#6b7489" font-size="14">예상 시나리오 (보장 아님)</text>`);
+  if (paths.length) out.push(`<text x="${(x(last) + step).toFixed(1)}" y="${top + 18}" fill="#6b7489" font-size="14">예상 시나리오 (보장 아님)</text>`);
   // 가격대 칠하기 → 선 → 캔들 순으로 그려 캔들이 위에 보이게 한다.
   for (const l of levels.filter((l) => l.to !== undefined)) {
     const a = y(Math.max(l.price, l.to)), b = y(Math.min(l.price, l.to));
@@ -48,6 +50,10 @@ export function signalChartSvg({ title, subtitle = "", note = "", bars, levels =
     const a = y(Math.max(b.open, b.close)), h = Math.max(1, y(Math.min(b.open, b.close)) - a);
     out.push(`<rect x="${(x(i) - body / 2).toFixed(1)}" y="${a.toFixed(1)}" width="${body.toFixed(1)}" height="${h.toFixed(1)}" fill="${color}"/>`);
   });
+  for (const l of overlays) {
+    const pts = l.values.map((v, i) => (v == null ? null : `${x(i).toFixed(1)},${y(v).toFixed(1)}`)).filter(Boolean).join(" ");
+    if (pts) out.push(`<polyline points="${pts}" fill="none" stroke="${l.color}" stroke-width="2.5" stroke-linejoin="round"/>`);
+  }
   for (const p of paths) {
     const pts = [[0, lastClose], ...p.points].map(([dx, v]) => `${x(last + dx).toFixed(1)},${y(v).toFixed(1)}`).join(" ");
     out.push(`<polyline points="${pts}" fill="none" stroke="${p.color}" stroke-width="2.5" stroke-dasharray="7 5" stroke-linejoin="round"/>`);
