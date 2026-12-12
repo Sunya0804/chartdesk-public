@@ -3,20 +3,42 @@
 window.ChartDeskProviders = (() => {
 	'use strict';
 
-	async function json(url) {
-		const response = await fetch(url);
+	// 주소에 종목·주기·조회 범위·장외 옵션이 모두 들어 있다. 응답을 읽는 동안만
+	// 같은 요청을 합치고, 각 호출자는 원문을 변경하지 않고 별도 봉을 만든다.
+	const pending = new Map();
+	const REQUEST_MS = 15000;
+
+	// 한 종목·주기에서 초기 이력을 새로 읽으면 그보다 오래된 최근 봉 응답은
+	// 재등록한 차트에 전달하지 않는다. 과거 페이지는 각 주소별로 따로 공유한다.
+	const seriesKey = (id, code, interval, endMs) =>
+		endMs === undefined ? JSON.stringify([id, code, interval]) : undefined;
+
+	async function requestJson(url) {
+		const response = await fetch(url, { signal: globalThis.AbortSignal?.timeout?.(REQUEST_MS) });
 		if (!response.ok) throw new Error(`HTTP ${ response.status }`);
 		return response.json();
 	}
 
-	/** 브라우저에서 직접 부를 수 없는 공급원은 로컬 서버를 거친다. */
-	const proxied = url => json(`/api/proxy?url=${ encodeURIComponent(url) }`);
+	function json(url, key = url) {
+		const current = pending.get(key);
+		const at = Date.now();
+		if (current?.url === url && at >= current.at && at - current.at < REQUEST_MS) return current.request;
+		const entry = { url, at };
+		entry.request = requestJson(url).finally(() => {
+			if (pending.get(key) === entry) pending.delete(key);
+		});
+		pending.set(key, entry);
+		return entry.request;
+	}
 
-	async function firstOk(bases, path) {
+	/** 브라우저에서 직접 부를 수 없는 공급원은 로컬 서버를 거친다. */
+	const proxied = (url, key) => json(`/api/proxy?url=${ encodeURIComponent(url) }`, key);
+
+	async function firstOk(bases, path, key) {
 		let lastError = new Error('요청 실패');
 		for (const base of bases) {
 			try {
-				return await json(base + path);
+				return await json(base + path, key);
 			}
 			catch (error) {
 				lastError = error;
@@ -76,14 +98,29 @@ window.ChartDeskProviders = (() => {
 		};
 	}
 
+	// 저장·조회·알림에서 같은 표준 키만 쓴다. 정수 시간은 분으로 중복 등록하지 않는다.
+	function customInterval(id) {
+		if (typeof id !== 'string' || !/^[1-9]\d{0,2}[mh]$/.test(id) || Object.hasOwn(BYBIT_INTERVALS, id)) return null;
+		const hours = id.endsWith('h');
+		const n = Number(id.slice(0, -1));
+		if (hours ? n >= 24 : n > 240 || n % 60 === 0) return null;
+		const minutes = hours ? n * 60 : n;
+		const step = [60, 30, 15, 5, 3, 1].find(size => minutes % size === 0);
+		return { id, label: n + (hours ? '시간' : '분'), seconds: minutes * 60,
+			base: step === 60 ? '1h' : step + 'm', count: minutes / step };
+	}
+
 	/**
 	 * 짧은 봉을 seconds 길이로 묶는다(UTC 기준 경계). 거래소가 그 주기를 주지 않을 때 쓴다.
 	 * 맨 앞 묶음은 앞부분 봉이 빠져 있을 수 있어 버린다.
 	 */
-	function aggregate(bars, seconds) {
+	function aggregate(bars, seconds, sessions) {
 		const out = [];
-		for (const bar of bars) {
-			const time = Math.floor(bar.time / seconds) * seconds;
+		let anchor = 0;
+		for (const [i, bar] of bars.entries()) {
+			// Yahoo는 장전·정규장·장후 각각의 첫 봉부터 다시 센다.
+			if (sessions && sessions[i].key !== sessions[i - 1]?.key) anchor = bar.time;
+			const time = anchor + Math.floor((bar.time - anchor) / seconds) * seconds;
 			const last = out[out.length - 1];
 			if (last && last.time === time) {
 				last.high = Math.max(last.high, bar.high);
@@ -92,11 +129,50 @@ window.ChartDeskProviders = (() => {
 				last.volume += bar.volume;
 			}
 			else {
-				out.push({ ...bar, time, partial: bar.time !== time });
+				const bucket = { ...bar, time, partial: bar.time !== time };
+				if (sessions?.[i].end != null) bucket.sessionEndUtc = sessions[i].end;
+				out.push(bucket);
 			}
 		}
 		if (out[0]?.partial) out.shift();
 		return out.map(({ partial, ...bar }) => bar);
+	}
+
+	// 첫 묶음의 앞부분이 잘려도 다음 과거 조회는 완전한 묶음의 시작 직전부터 이어진다.
+	// 꼬리 갱신도 누적값을 더하지 않고 하위 봉 전체를 다시 읽는다.
+	async function customKlines(read, code, frame, endMs, limit) {
+		const { base, seconds, count } = frame;
+		const size = limit == null ? 1000 : Math.min(1000, (limit + 1) * count);
+		const byTime = new Map();
+		const span = seconds * 1000;
+		let before = endMs === undefined ? undefined : Math.floor((endMs + 1) / span) * span - 1;
+		let precision, bars = [];
+		// 가장 긴 239분 합성도 OKX 과거 페이지(100개) 10장 안에 최근 세 묶음을 확보한다.
+		for (let page = 0; page < 10; page++) {
+			const result = await read(code, base, before, size);
+			precision ??= result.precision;
+			const previous = byTime.size;
+			for (const bar of result.bars) {
+				if (before === undefined || bar.time * 1000 <= before) byTime.set(bar.time, bar);
+			}
+			if (byTime.size === previous) break;
+			const raw = [...byTime.values()].sort((a, b) => a.time - b.time);
+			bars = aggregate(raw, seconds);
+			if (bars.length >= Math.min(limit ?? 3, 3)) break;
+			before = raw[0].time * 1000 - 1;
+		}
+		return { bars: limit == null ? bars : bars.slice(-limit), precision };
+	}
+
+	// 각 차트와 비교선의 마지막 봉은 서로 다를 수 있다. 진행봉을 포함한 최근
+	// 세 봉과 겹치지 않을 때만 초기 조회와 같은 범위를 다시 받아 누락분을 채운다.
+	async function tail(code, interval, lastTimeUtcSeconds) {
+		const { bars } = await this.klines(code, interval, undefined, 3);
+		// 사용자 지정 합성 봉은 앱의 loadTail이 하위 봉 수에 맞춰 한 번 복구한다.
+		if (Number.isFinite(lastTimeUtcSeconds) && bars[0]?.time > lastTimeUtcSeconds && !customInterval(interval)) {
+			return (await this.klines(code, interval)).bars;
+		}
+		return bars;
 	}
 
 	function decimalsOf(text) {
@@ -121,6 +197,7 @@ window.ChartDeskProviders = (() => {
 	// ---------- Binance (현물, USDT 무기한 선물): 웹소켓 실시간 ----------
 
 	function binance({ id, label, type, restBases, klinePath, infoPath, wsBases, suffix, accept }) {
+		const streams = new Map();
 		const provider = {
 			id,
 			label,
@@ -131,7 +208,7 @@ window.ChartDeskProviders = (() => {
 			async klines(code, interval, endMs, limit = 1000) {
 				const query = new URLSearchParams({ symbol: code, interval, limit: String(limit) });
 				if (endMs !== undefined) query.set('endTime', String(endMs));
-				const rows = await firstOk(restBases, `${ klinePath }?${ query }`);
+				const rows = await firstOk(restBases, `${ klinePath }?${ query }`, seriesKey(id, code, interval, endMs));
 				let precision = 0;
 				for (const row of rows.slice(-60)) {
 					for (let i = 1; i <= 4; i++) precision = Math.max(precision, decimalsOf(row[i]));
@@ -159,23 +236,51 @@ window.ChartDeskProviders = (() => {
 			},
 
 			streamBars(code, interval, onBar, onReconnect) {
-				let connectedBefore = false;
-				return openSocket(wsBases, `/ws/${ code.toLowerCase() }@kline_${ interval }`, (data) => {
-					if (data.e !== 'kline') return;
-					const k = data.k;
-					onBar({
-						time: Math.floor(k.t / 1000),
-						open: Number(k.o),
-						high: Number(k.h),
-						low: Number(k.l),
-						close: Number(k.c),
-						volume: Number(k.v),
+				const path = `/ws/${ code.toLowerCase() }@kline_${ interval }`;
+				let stream = streams.get(path);
+				if (!stream) {
+					const listeners = new Set();
+					const notify = callback => {
+						for (const listener of listeners) {
+							try {
+								callback(listener);
+							}
+							catch (error) {
+								// 한 차트의 갱신 오류가 다른 차트의 수신을 막지 않게 한다.
+								console.error('시세 갱신 실패', error);
+							}
+						}
+					};
+					let connectedBefore = false;
+					const socket = openSocket(wsBases, path, (data) => {
+						if (data.e !== 'kline') return;
+						const k = data.k;
+						const bar = {
+							time: Math.floor(k.t / 1000),
+							open: Number(k.o),
+							high: Number(k.h),
+							low: Number(k.l),
+							close: Number(k.c),
+							volume: Number(k.v),
+						};
+						notify(listener => listener.onBar({ ...bar }));
+					}, (up) => {
+						if (!up) return;
+						if (connectedBefore) notify(listener => listener.onReconnect?.());
+						connectedBefore = true;
 					});
-				}, (up) => {
-					if (!up) return;
-					if (connectedBefore) onReconnect();
-					connectedBefore = true;
-				});
+					stream = { listeners, socket };
+					streams.set(path, stream);
+				}
+				const listener = { onBar, onReconnect };
+				stream.listeners.add(listener);
+				return {
+					close() {
+						if (!stream.listeners.delete(listener) || stream.listeners.size) return;
+						streams.delete(path);
+						stream.socket.close();
+					},
+				};
 			},
 
 			quoteStream(onQuote, onState) {
@@ -239,40 +344,50 @@ window.ChartDeskProviders = (() => {
 			group: label,
 			pollMs: 3000,
 			quoteMs: 4000,
+			tail,
+			// 추천 조건의 저장 이력은 최근 한 페이지의 정정까지 반영한다.
+			async recentGroups(code, interval) {
+				if (!Object.hasOwn(UPBIT_GROUPED, interval)) throw new Error('지원하지 않는 묶음 주기입니다.');
+				const { bars } = await this.klines(code, '1h', undefined, 200);
+				return { bars: aggregate(bars, UPBIT_GROUPED[interval]) };
+			},
 			describe(code) {
 				const [quote, coin] = code.split('-');
 				return { display: `${ coin }${ quote }`, type: 'crypto', base: coin, quote };
 			},
 
-			async klines(code, interval, endMs, limit = 200) {
+			async klines(code, interval, endMs, limit) {
 				const seconds = UPBIT_GROUPED[interval];
 				if (seconds) {
-					// 1시간봉을 최대 4번(800개)까지 이어 받아 묶는다.
+					// 맨 앞 잘린 묶음까지 한 개 더 받는다. 초기 이력은 기존처럼
+					// 200개 단위로 최대 네 페이지, 최근 세 봉은 8·24·48개면 된다.
 					let hours = [];
 					let before = endMs;
-					const need = Math.min(800, limit * seconds / 3600 + seconds / 3600);
+					const need = Math.min(800, ((limit ?? 200) + 1) * seconds / 3600);
+					const count = Math.min(200, need);
 					while (hours.length < need) {
-						const page = (await this.klines(code, '1h', before, 200)).bars;
+						const page = (await this.klines(code, '1h', before, count)).bars;
 						if (page.length === 0) break;
 						hours = page.concat(hours);
 						before = page[0].time * 1000;
-						if (page.length < 200) break;
+						if (page.length < count) break;
 					}
-					return { bars: aggregate(hours, seconds) };
+					const bars = aggregate(hours, seconds);
+					return { bars: limit == null ? bars : bars.slice(-limit) };
 				}
-				const query = new URLSearchParams({ market: code, count: String(Math.min(limit, 200)) });
+				const query = new URLSearchParams({ market: code, count: String(Math.min(limit ?? 200, 200)) });
 				// to는 그 시각보다 앞선 봉만 돌려준다.
 				if (endMs !== undefined) query.set('to', new Date(endMs + toOffsetHours * 3600000).toISOString().slice(0, 19));
-				const rows = await json(`${ base }/v1/candles/${ UPBIT_PATHS[interval] }?${ query }`);
+				const rows = await json(`${ base }/v1/candles/${ UPBIT_PATHS[interval] }?${ query }`, seriesKey(id, code, interval, endMs));
 				return {
-					bars: rows.reverse().map(row => ({
+					bars: rows.map(row => ({
 						time: Date.parse(`${ row.candle_date_time_utc }Z`) / 1000,
 						open: row.opening_price,
 						high: row.high_price,
 						low: row.low_price,
 						close: row.trade_price,
 						volume: row.candle_acc_trade_volume,
-					})),
+					})).reverse(),
 				};
 			},
 
@@ -322,16 +437,16 @@ window.ChartDeskProviders = (() => {
 			async klines(code, interval, endMs, limit = 1000) {
 				const query = new URLSearchParams({ category, symbol: code, interval: BYBIT_INTERVALS[interval], limit: String(limit) });
 				if (endMs !== undefined) query.set('end', String(endMs));
-				const rows = unwrap(await json(`${ base }/kline?${ query }`)).list;
+				const rows = unwrap(await json(`${ base }/kline?${ query }`, seriesKey(id, code, interval, endMs))).list;
 				return {
-					bars: rows.reverse().map(row => ({
+					bars: rows.map(row => ({
 						time: Math.floor(Number(row[0]) / 1000),
 						open: Number(row[1]),
 						high: Number(row[2]),
 						low: Number(row[3]),
 						close: Number(row[4]),
 						volume: Number(row[5]),
-					})),
+					})).reverse(),
 				};
 			},
 
@@ -385,26 +500,27 @@ window.ChartDeskProviders = (() => {
 			group: 'OKX',
 			pollMs: 3000,
 			quoteMs: 5000,
+			tail,
 			describe: code => {
 				const [base, quote] = code.split('-');
 				return { display: display(code), type, base, quote };
 			},
 
-			async klines(code, interval, endMs) {
+			async klines(code, interval, endMs, limit = 300) {
 				// 최근 봉과 과거 봉의 주소가 다르다.
 				const path = endMs === undefined
-					? `market/candles?instId=${ code }&bar=${ OKX_BARS[interval] }&limit=300`
+					? `market/candles?instId=${ code }&bar=${ OKX_BARS[interval] }&limit=${ Math.min(limit, 300) }`
 					: `market/history-candles?instId=${ code }&bar=${ OKX_BARS[interval] }&limit=100&after=${ endMs + 1 }`;
-				const rows = unwrap(await json(`${ base }/${ path }`));
+				const rows = unwrap(await json(`${ base }/${ path }`, seriesKey(id, code, interval, endMs)));
 				return {
-					bars: rows.reverse().map(row => ({
+					bars: rows.map(row => ({
 						time: Math.floor(Number(row[0]) / 1000),
 						open: Number(row[1]),
 						high: Number(row[2]),
 						low: Number(row[3]),
 						close: Number(row[4]),
 						volume: Number(row[5]),
-					})),
+					})).reverse(),
 				};
 			},
 
@@ -462,14 +578,14 @@ window.ChartDeskProviders = (() => {
 	const options = { extended: false };
 
 	const yahooChart = (code, interval, range, extended = false) => proxied(
-		`https://query1.finance.yahoo.com/v8/finance/chart/${ encodeURIComponent(code) }?interval=${ interval }&range=${ range }&includePrePost=${ extended }`)
+		`https://query1.finance.yahoo.com/v8/finance/chart/${ encodeURIComponent(code) }?interval=${ interval }&range=${ range }&includePrePost=${ extended }`,
+		seriesKey('YAHOO', code, interval))
 		.then((body) => {
 			const result = body.chart?.result?.[0];
 			if (!result) throw new Error(body.chart?.error?.description ?? '데이터 없음');
 			return result;
 		});
 
-	/** 장중의 마지막 점은 봉 시작이 아니라 현재 시각으로 오므로, 봉 경계에 맞춰 정리한다. */
 	// Yahoo의 거래소 이름을 TradingView의 거래소 접두어로 바꾼다. 미국 상장 종목만 해당한다.
 	const TV_EXCHANGES = { PCX: 'AMEX', ASE: 'AMEX', BTS: 'AMEX', NYQ: 'NYSE', NMS: 'NASDAQ', NGM: 'NASDAQ', NCM: 'NASDAQ' };
 
@@ -502,17 +618,64 @@ window.ChartDeskProviders = (() => {
 		}
 	}
 
-	function yahooBars(result, frame, volumeOf = null) {
+	// 거래일별 실제 시간표를 우선한다. 장외 미포함 응답은 tradingPeriods 자체가 정규장 배열이다.
+	function yahooSessions(meta, offset, extended) {
+		const dayOf = time => Math.floor((time + offset) / 86400);
+		const valid = p => Number.isSafeInteger(p?.start) && Number.isSafeInteger(p.end)
+			&& p.start < p.end && p.end - p.start <= 86400;
+		const current = meta.currentTradingPeriod;
+		const periods = meta.tradingPeriods;
+		const days = new Map();
+		function add(kind, period) {
+			if (!valid(period)) return;
+			const session = { kind, start: period.start, end: period.end };
+			for (let day = dayOf(period.start); day <= dayOf(period.end - 1); day++) {
+				if (!days.has(day)) days.set(day, []);
+				days.get(day).push(session);
+			}
+		}
+		for (const kind of ['regular', 'pre', 'post']) {
+			const list = kind === 'regular' && Array.isArray(periods) ? periods : periods?.[kind];
+			if (Array.isArray(list)) list.flat().forEach(period => add(kind, period));
+			const fallback = current?.[kind];
+			if (!valid(fallback)) continue;
+			const day = dayOf(fallback.start);
+			if (!days.get(day)?.some(p => p.kind === kind && dayOf(p.start) === day)) add(kind, fallback);
+		}
+		return stamp => {
+			const day = dayOf(stamp);
+			const schedule = days.get(day) ?? [];
+			const match = schedule.find(p => p.start <= stamp && stamp < p.end);
+			if (match) return { key: match, ext: match.kind !== 'regular', start: match.start, end: match.end };
+
+			// 정규장 시간만 있는 경우 장전은 개장에 끝난다. 장후 종료는 추측하지 않는다.
+			const regular = schedule.find(p => p.kind === 'regular');
+			if (regular) {
+				if (stamp < regular.start) return { key: day + ':pre', ext: true, end: regular.start };
+				return { key: day + ':post', ext: true, start: regular.end };
+			}
+			// 과거 시간표가 없으면 기존처럼 현지 시각으로만 분류한다. 오늘의 종료 초는 재사용하지 않는다.
+			const ref = current?.regular;
+			if (extended && valid(ref)) {
+				const time = stamp + (dayOf(ref.start) - day) * 86400;
+				if (time < ref.start && time + 86400 >= ref.end) return { key: day + ':pre', ext: true };
+				if (time >= ref.end) return { key: day + ':post', ext: true };
+			}
+			return { key: day };
+		};
+	}
+
+	function yahooBars(result, frame, extended, volumeOf) {
 		const quote = result.indicators.quote[0];
-		const offset = result.meta.gmtoffset ?? 0;
+		const offset = Number.isSafeInteger(result.meta.gmtoffset) ? result.meta.gmtoffset : 0;
 		const bars = [];
 		const stamps = result.timestamp ?? [];
-		// 정규장 시작과 끝(거래소 현지 시각, 자정부터의 초). 그 밖의 봉은 장외 거래로 표시한다.
-		const regular = result.meta.currentTradingPeriod?.regular;
-		const dayPart = seconds => (((seconds + offset) % 86400) + 86400) % 86400;
-		const session = regular && !frame.daily && options.extended ? [dayPart(regular.start), dayPart(regular.end)] : null;
+		const sessionAt = frame.daily ? null : yahooSessions(result.meta, offset, extended);
+		const sessions = [];
 		stamps.forEach((stamp, i) => {
 			if (quote.close[i] === null || quote.open[i] === null) return;
+			const session = sessionAt?.(stamp);
+			if (frame.custom && !extended && session.ext) return;
 			let time = stamp;
 			const previous = bars[bars.length - 1];
 			if (frame.daily) {
@@ -524,11 +687,13 @@ window.ChartDeskProviders = (() => {
 						: day;
 				time = start * 86400 - offset;
 			}
-			else if (i === stamps.length - 1 && previous && (stamp - previous.time) % frame.seconds !== 0) {
-				time = previous.time + Math.floor((stamp - previous.time) / frame.seconds) * frame.seconds;
+			// 마지막 현재가가 새 세션에 속하면 직전 봉 대신 새 세션 시작에 맞춘다.
+			else if (i === stamps.length - 1 && previous) {
+				const anchor = session.key === sessions.at(-1).key ? previous.time : session.start;
+				if (anchor != null) time = anchor + Math.floor((stamp - anchor) / frame.seconds) * frame.seconds;
 			}
 			const bar = { time, open: quote.open[i], high: quote.high[i], low: quote.low[i], close: quote.close[i], volume: quote.volume[i] ?? 0 };
-			if (session && (dayPart(time) < session[0] || dayPart(time) >= session[1])) bar.ext = true;
+			if (extended && session.ext) bar.ext = true;
 			if (previous && previous.time === time) {
 				previous.high = Math.max(previous.high, bar.high);
 				previous.low = Math.min(previous.low, bar.low);
@@ -537,20 +702,33 @@ window.ChartDeskProviders = (() => {
 			}
 			else if (!previous || time > previous.time) {
 				bars.push(bar);
+				sessions.push(session);
 			}
 		});
 		if (volumeOf) {
 			// 장외 봉만 채운다. 정규장 봉은 Yahoo의 거래량을 그대로 둔다.
 			bars.forEach((bar, i) => {
 				if (!bar.ext) return;
-				const end = Math.min(bar.time + frame.seconds, bars[i + 1]?.time ?? Infinity);
+				const end = Math.min(bar.time + frame.seconds, bars[i + 1]?.time ?? Infinity, sessions[i].end ?? Infinity);
 				bar.volume = Math.max(bar.volume, volumeOf(bar.time, end));
 			});
 		}
+		if (frame.custom) return aggregate(bars, frame.custom, sessions);
+		if (frame.daily) return bars;
+
+		// 기본 봉은 명목 마감보다 이른 종료만 기록한다. 여러 세션이 한 봉에
+		// 묶이면 장외 표시는 첫 표본을 유지하되 종료는 마지막 표본을 따른다.
+		const seconds = frame.bucket ?? frame.seconds * (frame.group ?? 1);
+		function updateClose(bar, i) {
+			const end = sessions[i].end;
+			if (end > bar.time && end < bar.time + seconds) bar.sessionEndUtc = end;
+			else if (bar.sessionEndUtc != null) delete bar.sessionEndUtc;
+		}
+
 		// 3분봉은 1분봉을 시각 기준으로 묶는다(거래가 없는 분이 있어 개수로 묶으면 어긋난다).
 		if (frame.bucket) {
 			const out = [];
-			for (const bar of bars) {
+			for (const [i, bar] of bars.entries()) {
 				const time = Math.floor(bar.time / frame.bucket) * frame.bucket;
 				const target = out[out.length - 1];
 				if (target && target.time === time) {
@@ -560,16 +738,20 @@ window.ChartDeskProviders = (() => {
 					target.volume += bar.volume;
 				}
 				else out.push({ ...bar, time });
+				updateClose(out.at(-1), i);
 			}
 			return out;
 		}
-		if (!frame.group) return bars;
+		if (!frame.group) {
+			bars.forEach(updateClose);
+			return bars;
+		}
 
-		// 2·4·6·12시간봉은 1시간봉을, 3분봉은 1분봉을 거래일 안에서 묶는다.
+		// 2·4·6·12시간봉은 1시간봉을 거래일 안에서 묶는다.
 		const grouped = [];
 		let day = null;
 		let count = 0;
-		for (const bar of bars) {
+		for (const [i, bar] of bars.entries()) {
 			const today = Math.floor((bar.time + offset) / 86400);
 			if (today !== day) {
 				day = today;
@@ -585,9 +767,48 @@ window.ChartDeskProviders = (() => {
 				target.close = bar.close;
 				target.volume += bar.volume;
 			}
+			updateClose(grouped.at(-1), i);
 			count++;
 		}
 		return grouped;
+	}
+
+	// 가격·작도 알림과 관심종목에서 같은 시세를 쓴다. 장외 체결이 뜸하면 정규장 시세로 돌아간다.
+	function yahooExtendedPrice(result, now) {
+		const { meta, timestamp, indicators } = result;
+		const periods = meta.currentTradingPeriod;
+		const inSession = (period, t) => period && period.start <= t && t < period.end;
+		if (inSession(periods?.regular, now)) return meta.regularMarketPrice;
+		let price = meta.regularMarketPrice;
+		let latest = Number.isFinite(meta.regularMarketTime) ? meta.regularMarketTime : -Infinity;
+		function consider(time, value, session) {
+			// 1분봉 시작 시각 기준으로 최대 3분. 미래·전일 시세나 정규장보다 오래된 값은 제외한다.
+			if (!Number.isFinite(time) || time <= latest || time > now || now - time > 180) return;
+			if (!Number.isFinite(value) || value <= 0) return;
+			const period = periods?.[session];
+			if (period && (!inSession(period, now) || !inSession(period, time))) return;
+			latest = time;
+			price = value;
+		}
+		consider(meta.preMarketTime, meta.preMarketPrice, 'pre');
+		consider(meta.postMarketTime, meta.postMarketPrice, 'post');
+		const session = ['pre', 'post'].find(key => inSession(periods?.[key], now));
+		const closes = indicators?.quote?.[0]?.close;
+		if (session && timestamp && closes) {
+			for (let i = timestamp.length - 1; i >= 0; i--) {
+				if (!Number.isFinite(timestamp[i])) continue;
+				if (timestamp[i] < now - 180) break;
+				consider(timestamp[i], closes[i], session);
+			}
+		}
+		return price;
+	}
+
+	function yahooFrame(interval) {
+		const frame = customInterval(interval);
+		if (!frame) return YAHOO_FRAMES[interval];
+		// Yahoo의 3분도 합성 봉이므로 원본 1분을 사용한다.
+		return { ...YAHOO_FRAMES[frame.base === '3m' ? '1m' : frame.base], custom: frame.seconds };
 	}
 
 	const yahoo = {
@@ -607,29 +828,34 @@ window.ChartDeskProviders = (() => {
 
 		async klines(code, interval, endMs) {
 			if (endMs !== undefined) return { bars: [] };
-			const frame = YAHOO_FRAMES[interval];
+			const frame = yahooFrame(interval);
 			const extended = options.extended && !frame.daily;
 			const result = await yahooChart(code, frame.interval, frame.range, extended);
 			const volumeOf = extended ? await extendedVolume(code, result.meta, frame, 5000) : null;
-			return { bars: yahooBars(result, frame, volumeOf), precision: Math.min(8, result.meta.priceHint ?? 2) };
+			return { bars: yahooBars(result, frame, extended, volumeOf), precision: Math.min(8, result.meta.priceHint ?? 2) };
 		},
 
 		async tail(code, interval) {
-			const frame = YAHOO_FRAMES[interval];
+			const frame = yahooFrame(interval);
 			const extended = options.extended && !frame.daily;
 			const result = await yahooChart(code, frame.interval, frame.tail, extended);
 			// 같은 연결을 계속 쓰도록 처음과 같은 개수로 요청한다.
 			const volumeOf = extended ? await extendedVolume(code, result.meta, frame, 5000) : null;
-			return yahooBars(result, frame, volumeOf).slice(-3);
+			return yahooBars(result, frame, extended, volumeOf).slice(-3);
 		},
 
-		async quotes(codes) {
-			const results = await Promise.allSettled(codes.map(code => yahooChart(code, '1d', '1d')));
+		async quotes(codes, now = Date.now()) {
+			const extended = options.extended;
+			const results = await Promise.allSettled(codes.map(code => {
+				const regular = () => yahooChart(code, '1d', '1d');
+				// 분봉이 없는 종목은 기존 일봉 응답의 정규장 시세를 유지한다.
+				return extended ? yahooChart(code, '1m', '1d', true).catch(regular) : regular();
+			}));
 			const out = [];
 			results.forEach((result, i) => {
 				if (result.status !== 'fulfilled') return;
 				const meta = result.value.meta;
-				const price = meta.regularMarketPrice;
+				const price = extended && options.extended ? yahooExtendedPrice(result.value, now / 1000) : meta.regularMarketPrice;
 				const previous = meta.chartPreviousClose ?? meta.previousClose;
 				if (!Number.isFinite(price)) return;
 				out.push([codes[i], {
@@ -742,6 +968,15 @@ window.ChartDeskProviders = (() => {
 		yahoo,
 	];
 	const byId = new Map(list.map(provider => [provider.id, provider]));
+	for (const provider of list) {
+		const native = provider.klines.bind(provider);
+		provider.klines = async (code, interval, endMs, limit) => {
+			const frame = customInterval(interval);
+			if (!frame && !Object.hasOwn(BYBIT_INTERVALS, interval)) throw new Error('지원하지 않는 차트 주기입니다.');
+			if (frame && provider !== yahoo) return customKlines(native, code, frame, endMs, limit);
+			return native(code, interval, endMs, limit);
+		};
+	}
 
 	/** id를 공급원과 코드로 나눈다. 공급원을 모르면 null. */
 	function resolve(id) {
@@ -884,5 +1119,5 @@ window.ChartDeskProviders = (() => {
 			.sort((a, b) => b.time - a.time);
 	}
 
-	return { list, byId, resolve, describe, catalog, logos, news, koreanNews, options, curated: CURATED, searchRemote: query => yahoo.search(query) };
+	return { list, byId, resolve, describe, catalog, logos, news, koreanNews, options, customInterval, curated: CURATED, searchRemote: query => yahoo.search(query) };
 })();

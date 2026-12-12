@@ -1,8 +1,8 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { createHmac } from 'node:crypto';
-import { evaluate, formatReport, okxSign, dayOf, PRESETS } from '../screener.mjs';
-import { evaluateCoins, openFromEntry, watchCoins, BAR } from '../screener-coins.mjs';
+import { evaluate, formatReport, okxSign, dayOf, PRESETS } from '../personal/screener.mjs';
+import { evaluateCoins, openFromEntry, watchCoins, BAR } from '../personal/screener-coins.mjs';
 
 const DAY = 86400, START = Date.UTC(2025, 0, 2) / 1000 + 14.5 * 3600;
 // 꾸준히 오르는 일봉. tweak(i, bar)로 원하는 봉만 바꾼다.
@@ -113,7 +113,7 @@ test('ICT 지정가: 닿으면 시가와 지정가 중 유리한 값에 체결, 
 });
 
 test('검증에서 손실난 코인 전략은 참고로만 알리고, 추천 방식은 코인 자리를 따로 센다', async () => {
-  const { COIN_RULES, formatCoinReport } = await import('../screener-coins.mjs');
+  const { COIN_RULES, formatCoinReport } = await import('../personal/screener-coins.mjs');
   assert.deepEqual(Object.keys(COIN_RULES).filter((k) => COIN_RULES[k].trade), ['lshape', 'ictLong']);
   const result = { last: 1.7e9, btcTrend: '하락', exits: [], fills: [], cancels: [], entries: [], skipped: [], keep: [], waiting: [],
     notices: [{ sym: 'SOL', kind: 'oversold', dir: 1, entry: 100, stop: 94, tp: 106 }] };
@@ -124,7 +124,7 @@ test('검증에서 손실난 코인 전략은 참고로만 알리고, 추천 방
 });
 
 test('불타기: 진입가+2 ATR에 닿으면 한 번만 추가하고, 청산 때 추가분 수익도 따로 계산한다', async () => {
-	const { formatCoinReport } = await import('../screener-coins.mjs');
+	const { formatCoinReport } = await import('../personal/screener-coins.mjs');
 	const rise = coinBars(250, (i, b) => { if (i >= 240) { b.high = 100 + (i - 239) * 3; b.close = b.high - 1; b.low = b.high - 2; } });
 	const position = openFromEntry({ sym: 'SOL', kind: 'lshape', dir: 1, entry: 100, stop: 92, atr: 2 }, rise[239].time);
 	assert.equal(evaluateCoins({ BTC: rise, SOL: rise }, { positions: [position] }, 8).adds.length, 0);
@@ -163,7 +163,7 @@ test('장중 감시: 계획 가격에 닿은 1분봉이 있으면 한 번만 알
 });
 
 test('매수 알림에 매수 지정가와 걸어 둘 매도 지정가·손절을 같이 적는다', async () => {
-	const { formatCoinReport } = await import('../screener-coins.mjs');
+	const { formatCoinReport } = await import('../personal/screener-coins.mjs');
 	const result = { last: 1.7e9, btcTrend: '상승', exits: [], fills: [], cancels: [], skipped: [], keep: [], waiting: [], notices: [],
 		entries: [{ sym: 'BTC', kind: 'ictLong', dir: 1, entry: 100, stop: 95, cancel: 120, atr: 2, limit: true }, { sym: 'SOL', kind: 'lshape', dir: 1, entry: 200, stop: 184, atr: 4 }] };
 	const coin = formatCoinReport(result, 2, { ...PRESETS.balanced, ...PRESETS.balanced.coin, coin: PRESETS.balanced.coin });
@@ -178,7 +178,7 @@ test('매수 알림에 매수 지정가와 걸어 둘 매도 지정가·손절�
 });
 
 test('스크리닝 시작·종료를 알린다', async () => {
-	const { createScreener } = await import('../screener.mjs');
+	const { createScreener } = await import('../personal/screener.mjs');
 	const sent = [];
 	const screener = createScreener({ settings: async () => ({ enabled: true }), loadState: async () => ({}), saveState: async () => {}, broadcast: async (title, body) => sent.push(body) });
 	await screener.announce(true, '설정에서 켬');
@@ -189,8 +189,8 @@ test('스크리닝 시작·종료를 알린다', async () => {
 });
 
 test('매수 신호 차트에 매수·손절·익절 가격선과 예상 경로를 그린다', async () => {
-	const { stockChartSvg } = await import('../screener.mjs');
-	const { coinChartSvg } = await import('../screener-coins.mjs');
+	const { stockChartSvg } = await import('../personal/screener.mjs');
+	const { coinChartSvg } = await import('../personal/screener-coins.mjs');
 	const bars = series(80);
 	const svgs = {
 		ict: coinChartSvg({ sym: 'BTC', kind: 'ictLong', dir: 1, entry: 175, stop: 170, cancel: 185, atr: 2 }, bars),
@@ -211,7 +211,7 @@ test('매수 신호 차트에 매수·손절·익절 가격선과 예상 경로�
 });
 
 test('매수 신호가 있으면 차트 사진을 같이 보내고, 그림이 실패해도 글은 보낸다', async () => {
-	const { createScreener } = await import('../screener.mjs');
+	const { createScreener } = await import('../personal/screener.mjs');
 	for (const renderImage of [async () => Buffer.from('png'), async () => { throw new Error('gpu'); }]) {
 		const calls = [];
 		const screener = createScreener({ settings: async () => ({ enabled: true }), loadState: async () => ({}), saveState: async () => {}, broadcast: async (...args) => calls.push(args), renderImage });
@@ -221,7 +221,7 @@ test('매수 신호가 있으면 차트 사진을 같이 보내고, 그림이 �
 });
 
 test('실계좌 읽기 전용 키는 권한이 정확히 read_only일 때만 받고, GET으로 정해진 주소만 부른다', async (t) => {
-	const { checkReadKey, okxReadGet } = await import('../screener.mjs');
+	const { checkReadKey, okxReadGet } = await import('../personal/screener.mjs');
 	const calls = [];
 	let perm = 'read_only,trade';
 	t.mock.method(globalThis, 'fetch', async (url, init = {}) => {
@@ -242,7 +242,7 @@ test('실계좌 읽기 전용 키는 권한이 정확히 read_only일 때만 받
 });
 
 test('읽기 전용 계좌 상태에는 키·시크릿·암호가 없다', async (t) => {
-	const { readAccountStatus } = await import('../screener.mjs');
+	const { readAccountStatus } = await import('../personal/screener.mjs');
 	t.mock.method(globalThis, 'fetch', async (url) => {
 		const path = new URL(url).pathname;
 		const data = path.endsWith('/config') ? [{ perm: 'read_only', uid: '99887766', ip: '1.2.3.4' }]
@@ -259,7 +259,7 @@ test('읽기 전용 계좌 상태에는 키·시크릿·암호가 없다', async
 });
 
 test('실계좌 자산을 알면 진입 금액·수량과 내 계좌를 적고, 모르면 예전 알림 그대로다', async () => {
-	const { formatCoinReport } = await import('../screener-coins.mjs');
+	const { formatCoinReport } = await import('../personal/screener-coins.mjs');
 	const preset = { ...PRESETS.pyramid, ...PRESETS.pyramid.coin, coin: PRESETS.pyramid.coin };
 	const result = { last: 1.7e9, btcTrend: '상승', exits: [], fills: [], cancels: [], skipped: [], keep: [], waiting: [], notices: [],
 		entries: [{ sym: 'BTC', kind: 'ictLong', dir: 1, entry: 100, stop: 95, cancel: 120, atr: 2, limit: true }] };
@@ -303,7 +303,7 @@ function fakeOkx(t, { perm = 'read_only,trade', equity = 1000, realized = [], or
 const key = { key: 'k', secret: 's', passphrase: 'p' };
 
 test('모의 키 요청에는 항상 모의투자 머리말이 붙고, 실계좌 거래 키에만 빠진다', async (t) => {
-	const { demoAccount, liveCreds, demoCreds } = await import('../screener.mjs');
+	const { demoAccount, liveCreds, demoCreds } = await import('../personal/screener.mjs');
 	const calls = fakeOkx(t);
 	await demoAccount(key);
 	await demoAccount(demoCreds({ ...key, live: true })); // 저장된 값에 live가 섞여 있어도 모의는 모의
@@ -314,7 +314,7 @@ test('모의 키 요청에는 항상 모의투자 머리말이 붙고, 실계좌
 });
 
 test('실계좌 거래 키는 거래 권한이 있고 출금 권한이 없을 때만 받는다', async (t) => {
-	const { checkTradeKey } = await import('../screener.mjs');
+	const { checkTradeKey } = await import('../personal/screener.mjs');
 	for (const [perm, ok] of [['read_only,trade', true], ['read_only,trade,withdraw', false], ['read_only', false]]) {
 		t.mock.restoreAll();
 		fakeOkx(t, { perm });
@@ -324,7 +324,7 @@ test('실계좌 거래 키는 거래 권한이 있고 출금 권한이 없을 �
 });
 
 test('실계좌 주식 매수는 전략 비중대로 사고 추세 손절을 같이 걸며, 하루 손실 한도에 닿으면 사지 않는다', async (t) => {
-	const { desk, stockOrders, presetOf } = await import('../screener.mjs');
+	const { desk, stockOrders, presetOf } = await import('../personal/screener.mjs');
 	const config = { preset: 'balanced', liveTrading: true, okxTrade: key, demoTrading: true, okx: key };
 	const entry = () => ({ sym: 'PLTR', kind: 'trend', price: 100, stopLine: 95, atr: 3 });
 	let calls = fakeOkx(t, { equity: 1000 });
@@ -348,7 +348,7 @@ test('실계좌 주식 매수는 전략 비중대로 사고 추세 손절을 같
 });
 
 test('IBS 매수는 거래소 레버리지를 2배까지만 쓰고, 같은 종목을 IBS로 들고 있으면 추세 매수도 2배', async (t) => {
-	const { desk, stockOrders, presetOf } = await import('../screener.mjs');
+	const { desk, stockOrders, presetOf } = await import('../personal/screener.mjs');
 	const config = { preset: 'balanced', liveTrading: true, okxTrade: key };
 	const levers = async (entries, keep = []) => {
 		t.mock.restoreAll();
@@ -361,7 +361,7 @@ test('IBS 매수는 거래소 레버리지를 2배까지만 쓰고, 같은 종�
 });
 
 test('노출 배수를 1배로 하면 진입 비중이 1/3.2로 줄고 레버리지 1배로 주문한다', async (t) => {
-	const { desk, stockOrders, presetOf } = await import('../screener.mjs');
+	const { desk, stockOrders, presetOf } = await import('../personal/screener.mjs');
 	const config = { preset: 'balanced', exposure: 1, liveTrading: true, okxTrade: key };
 	assert.ok(Math.abs(presetOf(config).coin.size - 0.09375) < 1e-12);
 	const calls = fakeOkx(t, { equity: 1000 });
@@ -371,7 +371,7 @@ test('노출 배수를 1배로 하면 진입 비중이 1/3.2로 줄고 레버리
 });
 
 test('50일선이 오르면 주식 손절을 새로 걸고 예전 손절을 지운다', async (t) => {
-	const { desk, stockOrders, PRESETS } = await import('../screener.mjs');
+	const { desk, stockOrders, PRESETS } = await import('../personal/screener.mjs');
 	const calls = fakeOkx(t);
 	const p = { sym: 'PLTR', kind: 'trend', demo: { sz: '0.30', tag: 'cdabc', acct: 'live', stop: 93.1 } };
 	await stockOrders(desk({ okxTrade: key }, PRESETS.balanced), { exits: [], entries: [], keep: [p], stopLines: { PLTR: 100 } });
@@ -386,7 +386,7 @@ test('50일선이 오르면 주식 손절을 새로 걸고 예전 손절을 지�
 });
 
 test('체결 알림은 진입·손절·익절·신호 청산을 구분하고 수수료를 뺀 손익을 적는다', async (t) => {
-	const { fillLine, newFills } = await import('../screener.mjs');
+	const { fillLine, newFills } = await import('../personal/screener.mjs');
 	fakeOkx(t);
 	const base = { instId: 'PLTR-USDT-SWAP', accFillSz: '0.3', ordId: 'a' };
 	assert.match((await fillLine({ ...base, side: 'buy', avgPx: '100', pnl: '0', fee: '-0.015', reduceOnly: 'false' })).line, /🟢 매수\(롱\) 체결 · PLTR 0\.3 @ 100\.00 \(30\.00 USDT\)/);
@@ -407,7 +407,7 @@ test('체결 알림은 진입·손절·익절·신호 청산을 구분하고 수
 });
 
 test('정기 브리핑은 한국 시간 8시·20시 칸마다 한 번이고, 보유·평가손익·전략·가상 보유를 적는다', async () => {
-	const { briefSlot, briefing } = await import('../screener.mjs');
+	const { briefSlot, briefing } = await import('../personal/screener.mjs');
 	const kst = (h, m = 0) => Date.UTC(2026, 11, 10, h - 9, m);
 	assert.equal(briefSlot(kst(7, 59)), null);
 	assert.equal(briefSlot(kst(8)), '2026-12-10 8시');
@@ -429,7 +429,7 @@ test('정기 브리핑은 한국 시간 8시·20시 칸마다 한 번이고, 보
 });
 
 test('매도: 거래소 손절·익절이 이미 체결됐으면 또 팔지 않고, 주문이 실패하고 포지션이 남아 있으면 장부에 남긴다', async (t) => {
-	const { desk, stockOrders, presetOf } = await import('../screener.mjs');
+	const { desk, stockOrders, presetOf } = await import('../personal/screener.mjs');
 	const config = { preset: 'balanced', liveTrading: true, okxTrade: key };
 	const exit = () => ({ sym: 'NVDA', kind: 'ibs', demo: { sz: '1.00', tag: 'cdabc', acct: 'live', guarded: true } });
 	const sell = (calls) => calls.filter((c) => c.path.endsWith('/trade/order') && c.method === 'POST');

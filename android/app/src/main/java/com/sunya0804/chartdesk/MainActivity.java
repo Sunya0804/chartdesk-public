@@ -95,7 +95,7 @@ public class MainActivity extends Activity {
         String token = Base64.encodeToString(random, Base64.URL_SAFE | Base64.NO_WRAP | Base64.NO_PADDING);
         server = new LocalServer(this, token);
         try {
-            port = server.start();
+            port = server.start(BuildConfig.MARKET);
         } catch (IOException error) {
             Toast.makeText(this, "앱을 시작하지 못했습니다: " + error.getMessage(), Toast.LENGTH_LONG).show();
             finish();
@@ -107,7 +107,8 @@ public class MainActivity extends Activity {
         NotificationManager notifications = getSystemService(NotificationManager.class);
         notifications.createNotificationChannel(new NotificationChannel(ALERTS, "가격 알림", NotificationManager.IMPORTANCE_HIGH));
 
-        updater = new Updater(this);
+        // 판매판은 개인판 APK 배포 채널을 사용하지 않는다.
+        if (!BuildConfig.MARKET) updater = new Updater(this);
         web = createWebView();
         // 화면이 상태 표시줄, 내비게이션 바, 키보드 밑으로 들어가지 않게 그만큼 띄운다.
         root = new FrameLayout(this);
@@ -321,7 +322,7 @@ public class MainActivity extends Activity {
     }
 
     private void handleIntent(Intent intent) {
-        if (intent != null && Updater.ACTION_INSTALL_STATUS.equals(intent.getAction())) updater.onInstallStatus(intent);
+        if (updater != null && intent != null && Updater.ACTION_INSTALL_STATUS.equals(intent.getAction())) updater.onInstallStatus(intent);
     }
 
     @Override
@@ -388,12 +389,13 @@ public class MainActivity extends Activity {
 
         @JavascriptInterface
         public String updateStatus() {
-            return updater.status();
+            return updater == null ? "ChartDesk Market " + version() + " (앱 내 업데이트 미지원)" : updater.status();
         }
 
         @JavascriptInterface
         public void checkForUpdates(int id) {
-            updater.check(text -> resolve(id, text));
+            if (updater == null) resolve(id, updateStatus());
+            else updater.check(text -> resolve(id, text));
         }
 
         /** 내보낸 설정, 차트 이미지를 저장할 곳을 고르게 한다. */

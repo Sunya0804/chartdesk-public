@@ -2,8 +2,8 @@
 // 실제 OKX·야후로 나가지 않는다. fetch를 가짜로 바꿔 주소별로 답한다.
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { BAR } from '../screener-coins.mjs';
-import { createScreener, coinOrders, dayOf, desk, presetOf, stockOrders, STRATEGIES } from '../screener.mjs';
+import { BAR } from '../personal/screener-coins.mjs';
+import { createScreener, coinOrders, dayOf, desk, presetOf, stockOrders, STRATEGIES } from '../personal/screener.mjs';
 
 const DAY = 86400;
 const key = { key: 'k', secret: 's', passphrase: 'p' };

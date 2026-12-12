@@ -4,7 +4,7 @@
 import { readFileSync } from "node:fs";
 import vm from "node:vm";
 import { fileURLToPath } from "node:url";
-import { fmtPrice, signalChartSvg } from "./signal-chart.mjs";
+import { fmtPrice, signalChartSvg } from "../signal-chart.mjs";
 
 export const COINS = ["BTC", "ETH", "SOL", "XRP", "BNB", "DOGE", "ADA", "LINK"];
 // ICT 롱은 처음 보는 알트 12종에서도 두 구간(2020-22, 2022-12~) 모두 수익이라 이 종목들까지 넓힌다.
@@ -26,7 +26,8 @@ let indicators = null;
 function bulldanMarks(bars) {
   if (!indicators) {
     const context = vm.createContext({ window: {} });
-    vm.runInContext(readFileSync(fileURLToPath(new URL("./public/indicators.js", import.meta.url)), "utf8"), context);
+    // 불단은 개인 지표라 공통 지표 다음에 개인 지표 파일을 같은 곳에서 이어 읽는다.
+    for (const file of ["../public/indicators.js", "../public/personal/indicators.js"]) vm.runInContext(readFileSync(fileURLToPath(new URL(file, import.meta.url)), "utf8"), context);
     indicators = context.window.ChartDeskIndicators;
   }
   return indicators.byId.get("bulldan").calc(indicators.source(bars), {}).$signalMarks.filter((mark) => mark.reason);

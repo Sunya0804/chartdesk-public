@@ -5,15 +5,20 @@ const path = require('node:path');
 const vm = require('node:vm');
 const { Node, el, all } = require('./dom-helper.cjs');
 const source = fs.readFileSync(path.join(__dirname, '../public/app.js'), 'utf8');
-const indicatorSource = fs.readFileSync(path.join(__dirname, '../public/indicators.js'), 'utf8');
+const indicatorSources = ['indicators.js', 'personal/indicators.js'].map(file => fs.readFileSync(path.join(__dirname, '../public', file), 'utf8'));
 const plain = value => JSON.parse(JSON.stringify(value));
+function section(start, end) {
+	const from = source.indexOf(start), to = source.indexOf(end, from);
+	assert.ok(from >= 0 && to > from, start);
+	return source.slice(from, to);
+}
 function setup(frameBars) {
 	const ctx = vm.createContext({ window: {}, INTERVAL_SECONDS: { '1h': 3600, '4h': 14400 }, TZ_OFFSET: 0, symbolInfo: () => ({}), basisFor: () => ({ bars: frameBars }) });
-	vm.runInContext(indicatorSource, ctx);
+	for (const script of indicatorSources) vm.runInContext(script, ctx);
 	ctx.IND = ctx.window.ChartDeskIndicators;
 	vm.runInContext(source.match(/\tconst frameable =[^\n]+/)[0], ctx);
-	vm.runInContext(source.slice(source.indexOf('\tfunction mergeFrame'), source.indexOf('\t/** 공급원에서 최근 봉')), ctx);
-	vm.runInContext(source.slice(source.indexOf('\tfunction barIndexAt'), source.indexOf('\t// ---------- 표시 형식')), ctx);
+	vm.runInContext(section('function mergeFrame(', 'async function loadTail('), ctx);
+	vm.runInContext(section('function barIndexAt(', 'function formatPrice('), ctx);
 	vm.runInContext(`globalThis.Pane = class { ${ source.slice(source.indexOf('\t\tpointAt('), source.indexOf('\t\tsetIndicatorData() {')) } }`, ctx);
 	return { ctx, IND: ctx.IND, pane: new ctx.Pane() };
 }
@@ -101,12 +106,12 @@ test('주기 선택은 작도·shift 지표에 열리고 매물대만 제외한�
 	pane.bars = data(10); pane.inds = [ind]; pane.dead = false;
 	pane.cfg.interval = '4h'; pane.computeIndicators(); assert.equal(ind.framed, false);
 	const rows = new Node('div');
-	Object.assign(ctx, { state: { indicators: [{ ...ind.cfg, id: 'fvg', style: {} }] }, el, field: (label, control) => el('label', {}, el('span', { text: label }), control),
+	Object.assign(ctx, { el, field: (label, control) => el('label', {}, el('span', { text: label }), control),
 		numberInput: () => el('input'), checkInput: () => el('input'), colorInput: () => el('input'), WIDTH_OPTIONS: [],
 		selectInput: (value, options) => el('select', { value }, ...options.map(([value, text]) => el('option', { value, text }))),
 		INTERVALS: [['4h', '4시간']], popover: {}, openPopover: (_, ...children) => rows.replaceChildren(...children) });
 	vm.runInContext(source.slice(source.indexOf('\tfunction openIndicatorSettings'), source.indexOf('\t// ---------- 작도 ----------')), ctx);
-	ctx.anchor = {}; ctx.pane = { styleOf: () => ({}) };
+	ctx.anchor = {}; ctx.pane = { cfg: { indicators: [{ ...ind.cfg, id: 'fvg', style: {} }] }, styleOf: () => ({}) };
 	vm.runInContext("openIndicatorSettings(anchor,pane,'fvg')", ctx);
 	assert.ok(all(rows, node => node.tag === 'option' && node.value === '4h').length);
 });

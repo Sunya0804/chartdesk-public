@@ -6,6 +6,10 @@
 	<title>ChartDesk</title>
 	<link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 16 16'%3E%3Crect width='16' height='16' rx='3' fill='%23161a22'/%3E%3Cpath d='M4 11V6M8 12V4M12 10V7' stroke='%234c8dff' stroke-width='2' stroke-linecap='round'/%3E%3C/svg%3E">
 	<link rel="stylesheet" href="styles.css">
+	<link rel="stylesheet" href="sim-panel.css">
+	<link rel="stylesheet" href="exchange-accounts.css">
+	<link rel="stylesheet" href="practice-panel.css">
+	<link rel="stylesheet" href="license-settings.css">
 </head>
 <body>
 	<header class="topbar">
@@ -17,17 +21,20 @@
 		<div class="topbar-actions">
 			<button class="ai-btn" id="screener-btn" title="조건 검색: 지표 조건에 맞는 종목을 찾습니다">조건 검색</button>
 			<button class="ai-btn" id="signals-btn" aria-haspopup="dialog">신호·자동매매</button>
-			<button class="ai-btn" id="ai-btn" title="AI 분석: 지금 차트에 대해 Claude, GPT, Gemini와 대화합니다">✦ AI 분석</button>
+			<button class="ai-btn" id="ai-btn" title="AI 분석: 지금 차트에 대해 Claude, GPT, Gemini와 대화합니다">AI 분석</button>
 			<button class="ai-btn" id="settings-btn" title="설정" aria-label="설정" aria-haspopup="dialog">설정</button>
 			<div class="seg" id="layout-seg" role="group" aria-label="차트 배치" title="차트 배치">
 				<button data-layout="1" aria-label="차트 1개" title="차트 1개">1</button>
 				<button data-layout="2" aria-label="차트 2개 나란히" title="차트 2개 나란히">2</button>
 				<button data-layout="4" aria-label="차트 4개" title="차트 4개">4</button>
 			</div>
+			<button class="icon-btn" id="layout-menu" title="레이아웃" aria-label="레이아웃" aria-keyshortcuts="Control+s"><span id="layout-name" hidden></span></button>
 			<button class="icon-btn" id="opt-sync" title="십자선 동기화" aria-label="십자선 동기화"></button>
 			<button class="icon-btn" id="opt-link" title="심볼 연동: 한 차트의 종목을 바꾸면 함께 바뀝니다" aria-label="심볼 연동"></button>
+			<button class="icon-btn" id="opt-sync-group" title="차트 동기화 설정" aria-label="차트 동기화 설정" aria-haspopup="dialog">A ▾</button>
 			<span class="divider"></span>
 			<button class="icon-btn" id="shot-btn" title="차트 이미지 저장" aria-label="차트 이미지 저장"></button>
+			<button class="icon-btn" id="chart-settings-btn" title="차트 설정" aria-label="차트 설정" aria-haspopup="dialog"></button>
 			<button class="icon-btn" id="theme-btn" title="테마 전환" aria-label="테마 전환"></button>
 			<span class="conn" id="conn">연결 중</span>
 		</div>
@@ -37,34 +44,48 @@
 		<nav class="tools" id="tools" aria-label="작도 도구"></nav>
 		<section class="grid" id="grid"></section>
 		<aside class="side">
-			<div class="panel detail">
-				<div class="detail-head">
-					<span class="sym" id="detail-symbol"></span>
-					<span class="change" id="detail-change"></span>
+			<div class="side-panels">
+				<section class="panel grow object-tree" id="object-tree" aria-labelledby="object-tree-title" hidden>
+					<h2 id="object-tree-title">객체 트리</h2>
+					<div class="object-list" id="object-list"></div>
+				</section>
+				<div class="panel detail">
+					<div class="detail-head">
+						<span class="sym" id="detail-symbol"></span>
+						<span class="change" id="detail-change"></span>
+					</div>
+					<div class="sub" id="detail-sub"></div>
+					<div class="price" id="detail-price">–</div>
+					<dl class="stats">
+						<div><dt>고가</dt><dd id="detail-high">–</dd></div>
+						<div><dt>저가</dt><dd id="detail-low">–</dd></div>
+						<div><dt>거래대금</dt><dd id="detail-turnover">–</dd></div>
+					</dl>
 				</div>
-				<div class="sub" id="detail-sub"></div>
-				<div class="price" id="detail-price">–</div>
-				<dl class="stats">
-					<div><dt>고가</dt><dd id="detail-high">–</dd></div>
-					<div><dt>저가</dt><dd id="detail-low">–</dd></div>
-					<div><dt>거래대금</dt><dd id="detail-turnover">–</dd></div>
-				</dl>
-			</div>
-			<div class="panel perf" data-panel="perf">
-				<h2><button class="panel-toggle" aria-expanded="true" aria-controls="perf"><span class="panel-chevron" aria-hidden="true">▾</span>수익률</button></h2>
-				<div class="perf-body" id="perf"></div>
-			</div>
-			<div class="panel grow news-panel" data-panel="news">
-				<h2><button class="panel-toggle" aria-expanded="true" aria-controls="news"><span class="panel-chevron" aria-hidden="true">▾</span>관련 뉴스</button> <button class="icon-btn" id="news-refresh" title="뉴스 새로 받기" aria-label="뉴스 새로 받기"></button></h2>
-				<ul class="list" id="news"></ul>
-			</div>
-			<div class="panel grow" data-panel="watchlist">
-				<h2><button class="panel-toggle" aria-expanded="true" aria-controls="watchlist"><span class="panel-chevron" aria-hidden="true">▾</span>관심종목</button> <button class="icon-btn" id="wl-add" title="종목 추가" aria-label="종목 추가"></button></h2>
-				<ul class="list" id="watchlist"></ul>
-			</div>
-			<div class="panel grow" data-panel="alerts" id="alerts-panel">
-				<h2><button class="panel-toggle" aria-expanded="true" aria-controls="alerts"><span class="panel-chevron" aria-hidden="true">▾</span>알림</button> <button class="text-btn small" id="notify-btn" hidden>데스크톱 알림 켜기</button></h2>
-				<ul class="list" id="alerts"></ul>
+				<div class="panel perf" data-panel="perf">
+					<h2><button class="panel-toggle" aria-expanded="true" aria-controls="perf"><span class="panel-chevron" aria-hidden="true">▾</span>수익률</button></h2>
+					<div class="perf-body" id="perf"></div>
+				</div>
+				<div class="panel grow news-panel" data-panel="news">
+					<h2><button class="panel-toggle" aria-expanded="true" aria-controls="news"><span class="panel-chevron" aria-hidden="true">▾</span>관련 뉴스</button> <button class="icon-btn" id="news-refresh" title="뉴스 새로 받기" aria-label="뉴스 새로 받기"></button></h2>
+					<ul class="list" id="news"></ul>
+				</div>
+				<div class="panel grow" data-panel="watchlist">
+					<h2>
+						<button class="panel-toggle" aria-expanded="true" aria-controls="watchlist"><span class="panel-chevron" aria-hidden="true">▾</span>관심종목</button>
+						<select id="wl-select" aria-label="관심목록 전환"></select>
+						<button class="icon-btn" id="wl-menu" title="목록 관리 및 열 선택" aria-label="목록 관리 및 열 선택"></button>
+						<button class="icon-btn" id="wl-add" title="종목 추가" aria-label="종목 추가"></button>
+					</h2>
+					<ul class="list" id="watchlist"></ul>
+				</div>
+				<div class="panel grow" data-panel="alerts" id="alerts-panel">
+					<h2><button class="panel-toggle" aria-expanded="true" aria-controls="alerts"><span class="panel-chevron" aria-hidden="true">▾</span>알림</button>
+						<button class="text-btn small" id="notify-btn" hidden>데스크톱 알림 켜기</button>
+						<button class="text-btn small" id="alert-history-btn" aria-label="알림 기록" aria-haspopup="dialog">기록</button>
+					</h2>
+					<ul class="list" id="alerts"></ul>
+				</div>
 			</div>
 			<footer class="attrib">
 				시세: Binance · Upbit · Bithumb · Bybit · OKX · Yahoo Finance 공개 데이터 · 차트:
@@ -79,14 +100,38 @@
 
 	<script src="vendor/lightweight-charts.standalone.production.js"></script>
 	<script src="providers.js"></script>
+	<script src="watchlist.js"></script>
 	<script src="indicators.js"></script>
+	<script src="personal/indicators.js"></script>
 	<script src="indicator-help.js"></script>
+	<script src="personal/indicator-help.js"></script>
+	<script src="personal/screener.js"></script>
 	<script src="drawings.js"></script>
+	<script src="data-window.js"></script>
 	<script src="changelog.js"></script>
+	<script src="personal/changelog.js"></script>
 	<script src="rules.js"></script>
+	<script src="personal/rules.js"></script>
 	<script src="paper.js"></script>
+	<script src="workspace-sync.js"></script>
+	<script src="alert-sync.js"></script>
+	<script src="exchange-accounts.js"></script>
 	<script src="app.js"></script>
+	<script src="market-settings.js"></script>
 	<script src="ai.js"></script>
+	<script src="personal/ai-presets.js"></script>
+	<script src="sim-limits.js"></script>
+	<script src="sim-engine.js"></script>
+	<script src="sim-runner.js"></script>
+	<script src="sim-panel.js"></script>
 	<script src="lab.js"></script>
+	<script src="practice-quotes.js"></script>
+	<script src="practice-engine.js"></script>
+	<script src="practice-panel.js"></script>
+	<script src="license-config.js"></script>
+	<script src="license-client.js"></script>
+	<script src="license-registry.js"></script>
+	<script src="license-runtime.js"></script>
+	<script src="license-settings.js"></script>
 </body>
 </html>

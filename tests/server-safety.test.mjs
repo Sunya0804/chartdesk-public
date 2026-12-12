@@ -15,6 +15,26 @@ const PORT = 51793; // 설치된 앱(51730)·개발 서버(5173)와 겹치지 �
 const realFetch = globalThis.fetch;
 const sleep = (ms) => new Promise((done) => setTimeout(done, ms));
 
+test('차트 감시는 로컬 쿠키와 출처를 확인하고 같은 이벤트를 채널별로 한 번만 전송한다', async t => {
+	const env = await setup(t);
+	const { url } = await startServer({ port: PORT, keyFile: env.keyFile, screener: false });
+	t.after(stopServer);
+	const cookie = (await realFetch(url)).headers.get('set-cookie').split(';')[0];
+	const event = { id: 'x', createdAt: 123, at: 456, bar: null, body: '가격 도달' };
+	const data = { client: 'test-monitor-client', seq: 5, tzOffset: 0, remote: true, alerts: [], fired: [event] };
+	const post = (body, headers = {}) => realFetch(url + 'api/alerts/sync', {
+		method: 'POST', headers: { 'content-type': 'application/json', cookie, ...headers }, body: JSON.stringify(body),
+	});
+	assert.equal((await post(data, { cookie: '' })).status, 403);
+	assert.equal((await post(data, { origin: 'https://example.org' })).status, 403);
+	assert.equal((await post(data, { 'content-type': 'text/plain' })).status, 415);
+	assert.equal((await post({})).status, 400);
+	assert.equal((await post(data)).status, 200);
+	assert.equal((await post(data)).status, 200);
+	for (let i = 0; i < 50 && !env.calls.length; i++) await sleep(10);
+	for (const channel of ['api.telegram.org', 'discord.com']) assert.deepEqual(env.texts(channel), ['🔔 ChartDesk 알림\n가격 도달']);
+});
+
 /**
  * 임시 폴더에 키 파일을 두고 fetch를 가짜로 바꾼다. 보낸 것을 calls에 { host, path, query, body }로 남긴다.
  * down(call) → true면 그 요청은 끊긴 것으로 한다. okxGate: OKX 응답을 붙잡아 둘 Promise.

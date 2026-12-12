@@ -5,7 +5,7 @@ const path = require('node:path');
 const vm = require('node:vm');
 
 const ctx = vm.createContext({ window: {} });
-for (const file of ['indicators.js', 'rules.js']) {
+for (const file of ['indicators.js', 'personal/indicators.js', 'rules.js', 'personal/rules.js']) {
 	vm.runInContext(fs.readFileSync(path.join(__dirname, '../public', file), 'utf8'), ctx);
 }
 const { ChartDeskIndicators: IND, ChartDeskRules: RULES } = ctx.window;

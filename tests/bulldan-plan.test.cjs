@@ -7,7 +7,9 @@ const { Node, el, all } = require('./dom-helper.cjs');
 const read = name => fs.readFileSync(path.join(__dirname, '../public', name), 'utf8');
 const ctx = vm.createContext({ window: {} });
 vm.runInContext(read('indicators.js'), ctx);
+vm.runInContext(read('personal/indicators.js'), ctx);
 vm.runInContext(read('rules.js'), ctx);
+vm.runInContext(read('personal/rules.js'), ctx);
 const { ChartDeskIndicators: IND, ChartDeskRules: RULES } = ctx.window;
 const def = IND.byId.get('bulldan');
 const plain = value => JSON.parse(JSON.stringify(value));
@@ -297,7 +299,7 @@ test('추천 타점 검사는 차트보다 짧은 공급원 첫 페이지를 채
 	const alerts = [closedAt - 1000, closedAt + 1000].map(createdAt => ({ kind: 'cond', symbol: target, interval: '1h',
 		active: true, repeat: false, createdAt, cond: recommendation(1) }));
 	const app = vm.createContext({
-		IND, RULES, Date: class extends Date { static now() { return now; } }, state: { alerts },
+		IND, RULES, Date: class extends Date { static now() { return now; } }, state: { alerts, alertHistory: [] }, alertSync: null,
 		PROV: { resolve: () => ({ provider: {} }) }, TZ_OFFSET: 0, INTERVAL_SECONDS: { '1h': 3600 }, panes: [chart], basisBars: new Map(),
 		symbolInfo: () => ({}), symbolTitle: symbol => symbol.split(':')[1], formatPrice: String, intervalLabel: () => '1시간',
 		alertsChanged() {}, announceAlert: message => messages.push(message),
@@ -359,7 +361,7 @@ test('범례는 보유 중 진입 이유와 최신 셋업을 되짚을 수 있�
 	vm.runInContext(source.slice(source.indexOf('\tfunction formatPrice'), source.indexOf('\tfunction cssColors')), app);
 	vm.runInContext(`globalThis.Pane = class { ${ source.slice(source.indexOf('\t\tupdateLegend('), source.indexOf('\t\tsyncPriceLines()')) } }`, app);
 	const pane = new app.Pane(), planValue = {};
-	Object.assign(pane, { bars: data, cells: {}, compares: [], positionLegends() {}, inds: [{ def: { plots: [] }, out, planValue }] });
+	Object.assign(pane, { bars: data, cells: {}, compares: [], positionLegends() {}, inds: [{ def: { ...def, plots: [] }, out, legendValue: planValue }] });
 	pane.updateLegend(20);
 	assert.match(planValue.textContent, /보유 중 · 진입 이유: 꼬리: 종가 149.*구조 중 2\/4.*탈출가/);
 	pane.inds[0].out = calc(data, { plan: 0 });

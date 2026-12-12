@@ -56,7 +56,7 @@ window.ChartDeskPaper = (() => {
 		}
 
 		/**
-		 * 주문 크기를 수량으로 바꾼다. reduce: 포지션을 줄이기만 하는 주문인지(반대 방향 비율 주문).
+		 * 주문 크기를 수량으로 바꾼다. reduce: 포지션을 줄이기만 하는 주문인지(반대 방향 비율 주문, 현물 매도).
 		 * reserve: 새로 여는 몫에 필요한 증거금과 수수료(대기 주문이 잡아 둘 돈).
 		 */
 		size(side, sizing, price) {
@@ -82,9 +82,10 @@ window.ChartDeskPaper = (() => {
 			if (!this.futures && side < 0) {
 				if (!p) throw new Error('현물은 가진 만큼만 팔 수 있습니다. 숏은 선물 종목에서 할 수 있습니다.');
 				qty = Math.min(qty, p.qty);
+				reduce = true;
 			}
 			const opening = opposite ? Math.max(0, qty - p.qty) : qty;
-			const reserve = reduce || (!this.futures && opposite) ? 0 : opening * price / this.leverage * (1 + this.leverage * this.fee);
+			const reserve = reduce ? 0 : opening * price / this.leverage * (1 + this.leverage * this.fee);
 			if (reserve > this.available() * (1 + 1e-9)) throw new Error(`쓸 수 있는 현금이 모자랍니다 (필요 ${ reserve.toFixed(2) }, 가능 ${ this.available().toFixed(2) }).`);
 			return { qty, reduce, reserve };
 		}
@@ -197,16 +198,19 @@ window.ChartDeskPaper = (() => {
 			const events = [];
 			for (const order of this.orders.slice()) {
 				const hit = order.side > 0 ? bar.low <= order.price : bar.high >= order.price;
-				if (!hit) continue;
+				// 같은 봉의 앞선 체결로 취소된 주문은 새 포지션에 적용하지 않는다.
+				if (!hit || !this.orders.includes(order)) continue;
 				this.cancel(order.id);
 				// 시가가 이미 지정가보다 유리하면 시가에 체결된다.
 				const price = order.side > 0 ? Math.min(bar.open, order.price) : Math.max(bar.open, order.price);
-				if (order.reduce && (!this.position || this.position.side === order.side)) {
+				const p = this.position;
+				if (order.reduce && (!p || p.side !== -order.side)) {
 					events.push(`지정가 ${ this.sideName(order.side) } 취소: 줄일 포지션이 없습니다`);
 					continue;
 				}
 				try {
-					events.push(this.fill(order.side, order.qty, price, bar.time, '지정가'));
+					const qty = order.reduce ? Math.min(order.qty, p.qty) : order.qty;
+					events.push(this.fill(order.side, qty, price, bar.time, '지정가'));
 				}
 				catch (error) {
 					events.push(`지정가 ${ this.sideName(order.side) } 취소: ${ error.message }`);

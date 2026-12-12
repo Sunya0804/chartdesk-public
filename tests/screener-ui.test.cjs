@@ -5,10 +5,12 @@ const path = require('node:path');
 const vm = require('node:vm');
 const { el, all } = require('./dom-helper.cjs');
 
-const source = fs.readFileSync(path.join(__dirname, '../public/app.js'), 'utf8');
+const read = file => fs.readFileSync(path.join(__dirname, '../public', file), 'utf8');
+const source = read('app.js');
+const screen = read('personal/screener.js');
 const section = (start, end) => source.slice(source.indexOf(start), source.indexOf(end));
 const code = [
-	section('\tfunction formatPrice(', '\tfunction formatBulldanPlan('),
+	section('\tfunction formatPrice(', '\tfunction cssColors('),
 	section('\tconst field =', '\tfunction listen('),
 	section('\t// ---------- 주식·코인 스크리너', '\t// ---------- 메시지 알림'),
 ].join('\n');
@@ -87,7 +89,7 @@ function setup({ platform, native, missing, missingAccount, connected = false, t
 					result = { ...state, lines: ['자동매매 중지', body.closeAll ? '포지션 정리' : '포지션 유지'] };
 					break;
 				case 'run':
-					result = app.result;
+					result = await app.result;
 					break;
 				case 'breaker/reset':
 					state.breaker.tripped = false;
@@ -97,10 +99,44 @@ function setup({ platform, native, missing, missingAccount, connected = false, t
 			}
 			return { status: 200, ok: true, json: async () => structuredClone(result) };
 		} });
+	vm.runInContext(screen, ctx);
 	vm.runInContext(code, ctx);
-	app.box = vm.runInContext('screenerSection()', ctx);
+	app.open = vm.runInContext('screenerSection', ctx);
+	app.box = app.open();
 	return app;
 }
+
+test('개인 스크리너는 앱보다 먼저 한 번만 등록하고 판매판은 모듈 없이 초기화한다', () => {
+	const scripts = [...read('index.html').matchAll(/<script src="([^"]+)"><\/script>/g)].map(match => match[1]);
+	const index = scripts.indexOf('personal/screener.js');
+	assert.ok(index >= 0 && index < scripts.indexOf('app.js'));
+	assert.equal(scripts.lastIndexOf('personal/screener.js'), index);
+	const ctx = vm.createContext({ window: {}, el });
+	vm.runInContext(code, ctx);
+	assert.equal(vm.runInContext('screenerSection', ctx), undefined);
+	assert.equal(vm.runInContext('screenerRequest', ctx), undefined);
+});
+
+test('미리보기 중 신호 창을 다시 열면 완료 후에만 현황을 다시 읽는다', async () => {
+	const app = setup();
+	await tick();
+	const result = app.result;
+	let finish;
+	app.result = new Promise(resolve => { finish = resolve; });
+	const pending = named(app.box, '지금 확인(미리보기)').emit('click');
+	app.box.isConnected = false;
+	const reopened = app.open();
+	const requests = () => app.calls.map(call => call.route).filter(route => route === 'status' || route === 'run');
+	await tick();
+	assert.deepEqual(requests(), ['status', 'run']);
+	assert.equal(reopened.hidden, true);
+	finish(result);
+	await pending;
+	await tick();
+	assert.deepEqual(requests(), ['status', 'run', 'status']);
+	assert.equal(reopened.hidden, false);
+	named(reopened, 'BTC · ICT 숏');
+});
 
 test('신호 스크리너에 보유·대기와 최근 50건, 지난 보고서를 표시한다', async () => {
 	const { box, calls } = setup({ connected: true });
@@ -598,8 +634,8 @@ test('처음 설정 체크리스트는 남은 단계를 펼쳐 보이고, 알림
 	const list = find(app.box, n => n.className === 'screener-checklist');
 	assert.equal(list.open, true);
 	assert.equal(list.children[0].textContent, '처음 설정 2/5');
-	assert.deepEqual(all(list, n => n.tag === 'li').map(n => n.textContent), ['① 텔레그램 연결 — 아직', '② 거래 키 — 완료',
-		'③ 자동매매 스타일·배수 — 완료', '④ 스크리너 켜기 — 아직', '⑤ 실계좌 켜기 — 아직']);
+	assert.deepEqual(all(list, n => n.tag === 'li').map(n => n.textContent), ['1. 텔레그램 연결 — 아직', '2. 거래 키 — 완료',
+		'3. 자동매매 스타일·배수 — 완료', '4. 스크리너 켜기 — 아직', '5. 실계좌 켜기 — 아직']);
 	assert.equal(find(app.box, n => n.className === 'screener-settings').open, true);
 	const live = toggle(app.box, '실계좌 자동매매');
 	live.checked = true;

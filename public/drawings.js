@@ -2,6 +2,7 @@
 window.ChartDeskDrawings = (() => {
 	'use strict';
 
+	const drawingId = () => Math.random().toString(36).slice(2, 10);
 	const HANDLE_RADIUS = 5;
 	const HIT_DISTANCE = 6;
 	const MAGNET_DISTANCE = 14;
@@ -83,10 +84,11 @@ window.ChartDeskDrawings = (() => {
 		{ id: 'timecycles', type: 'cycle', name: '시간 주기', points: 2, style: { width: 1, variant: 'arcs' } },
 		{ id: 'sine', type: 'cycle', name: '사인 라인', points: 2, style: { width: 1, variant: 'sine' } },
 		// 예측
-		{ id: 'long', type: 'position', name: '매수 포지션', points: 1, style: { side: 'long' }, fields: [], seed: true },
-		{ id: 'short', type: 'position', name: '매도 포지션', points: 1, style: { side: 'short' }, fields: [], seed: true },
+		{ id: 'long', type: 'position', name: '매수 포지션', points: 3, style: { side: 'long' }, fields: [], seed: true },
+		{ id: 'short', type: 'position', name: '매도 포지션', points: 3, style: { side: 'short' }, fields: [], seed: true },
 		{ id: 'forecast', type: 'forecast', name: '포지션 예측', points: 2, fields: ['width', 'dash'] },
-		{ id: 'barspattern', type: 'barspattern', name: '봉패턴', points: 2, style: { color: '#787b86' }, fields: ['color'], progressive: true },
+		// 두 점으로 구간을 고른 뒤 봉 데이터와 시작점 하나만 저장한다.
+		{ id: 'barspattern', type: 'barspattern', name: '봉패턴', points: 1, placementPoints: 2, style: { color: '#787b86' }, fields: ['color'], progressive: true },
 		{ id: 'ghost', type: 'ghost', name: '고스트 피드', points: 'many', fields: [] },
 		{ id: 'sector', type: 'sector', name: '섹터', points: 3, style: { fill: 0.15 }, fields: FILL_FIELDS, loose: true },
 		// 거래량 기반
@@ -305,6 +307,100 @@ window.ChartDeskDrawings = (() => {
 	const activeLevels = style => style.levels
 		.filter(level => level.on && Number.isFinite(level.value))
 		.sort((x, y) => x.value - y.value);
+
+	// 포인터 판정에서는 거래량 분포만 재사용한다. 축·화면 좌표와 핸들은 항상 다시 구한다.
+	// 배열을 교체하지 않은 과거 봉 정정도 놓치지 않도록 실제 집계 입력을 비교한다.
+	const profileHits = new WeakMap();
+	// 봉 배열마다 입력은 한 벌(최대 3 MiB)만 보관하고 도형 참조 없이 범위별 집계만 남긴다.
+	const MAX_PROFILE_BARS = 131072;
+	const MAX_PROFILE_RANGES = 256;
+	function sameProfileBars(bars, from, to, inputs) {
+		for (let i = to, j = to * 3; i >= from; i--, j -= 3) {
+			const bar = bars[i];
+			if (bar.low !== inputs[j] || bar.high !== inputs[j + 1] || bar.volume !== inputs[j + 2]) return false;
+		}
+		return true;
+	}
+
+	// hitAt 한 번 안에서만 직전에 검증한 구간을 건너뛴다. 다음 포인터 판정은 다시 비교한다.
+	class ProfileCheck {
+		matches(bars, from, to, inputs) {
+			const overlap = this.inputs === inputs && this.from <= to && this.to >= from;
+			const same = overlap
+				? sameProfileBars(bars, this.to + 1, to, inputs) && sameProfileBars(bars, from, this.from - 1, inputs)
+				: sameProfileBars(bars, from, to, inputs);
+			if (same) {
+				this.inputs = inputs;
+				this.from = overlap ? Math.min(this.from, from) : from;
+				this.to = overlap ? Math.max(this.to, to) : to;
+			}
+			return same;
+		}
+	}
+
+	function profileData(bars, from, to, forHit) {
+		let cache;
+		let inputs;
+		const key = from * MAX_PROFILE_BARS + to;
+		if (forHit && bars.length > MAX_PROFILE_BARS) {
+			// 같은 배열이 상한을 넘어 성장한 경우에도 기존 버퍼를 붙잡지 않는다.
+			profileHits.delete(bars);
+		} else if (forHit) {
+			cache = profileHits.get(bars);
+			if (!cache) {
+				cache = { inputs: new Float64Array(bars.length * 3), ranges: new Map() };
+				profileHits.set(bars, cache);
+			} else if (cache.inputs.length < bars.length * 3) {
+				// 진행 봉 추가 때마다 전체 버퍼를 복사하지 않도록 여유를 둔다.
+				const capacity = Math.min(MAX_PROFILE_BARS, Math.ceil(bars.length * 1.25));
+				const grown = new Float64Array(capacity * 3);
+				grown.set(cache.inputs);
+				cache.inputs = grown;
+			}
+			inputs = cache.inputs;
+			const saved = cache.ranges.get(key);
+			if (saved && (forHit instanceof ProfileCheck
+				? forHit.matches(bars, from, to, inputs)
+				: sameProfileBars(bars, from, to, inputs))) return saved;
+		}
+		let low = Infinity;
+		let high = -Infinity;
+		let firstChanged = Infinity;
+		let lastChanged = -1;
+		for (let i = from, j = from * 3; i <= to; i++, j += 3) {
+			const bar = bars[i];
+			low = Math.min(low, bar.low);
+			high = Math.max(high, bar.high);
+			if (inputs && (bar.low !== inputs[j] || bar.high !== inputs[j + 1] || bar.volume !== inputs[j + 2])) {
+				if (i < firstChanged) firstChanged = i;
+				lastChanged = i;
+				inputs[j] = bar.low;
+				inputs[j + 1] = bar.high;
+				inputs[j + 2] = bar.volume;
+			}
+		}
+		// 공유 입력을 갱신하면 다른 범위에서 같은 정정을 감지할 수 없으므로 겹친 집계를 버린다.
+		if (cache && lastChanged >= 0) {
+			for (const [id, range] of cache.ranges) {
+				if (range.from <= lastChanged && range.to >= firstChanged) cache.ranges.delete(id);
+			}
+		}
+		const rows = 24;
+		const step = (high - low) / rows;
+		const volumes = new Array(rows).fill(0);
+		for (let i = from; i <= to && step > 0; i++) {
+			const first = Math.min(rows - 1, Math.floor((bars[i].low - low) / step));
+			const last = Math.min(rows - 1, Math.floor((bars[i].high - low) / step));
+			const share = bars[i].volume / (last - first + 1);
+			for (let row = first; row <= last; row++) volumes[row] += share;
+		}
+		const result = { from, to, low, high, step, volumes, peak: Math.max(...volumes) };
+		if (cache) {
+			if (cache.ranges.size >= MAX_PROFILE_RANGES) cache.ranges.delete(cache.ranges.keys().next().value);
+			cache.ranges.set(key, result);
+		}
+		return result;
+	}
 
 	// 작도 종류별로 모양을 만드는 함수. c = { drawing, tool, style, stroke, px(화면 좌표), points, shape, size }
 	const BUILDERS = {
@@ -960,37 +1056,25 @@ window.ChartDeskDrawings = (() => {
 			// 점이 하나면 그 봉부터 마지막 봉까지 잰다.
 			const to = Math.min(bars.length - 1, ends.length > 1 ? Math.max(...ends) : bars.length - 1);
 			if (to < from) return;
-			let low = Infinity;
-			let high = -Infinity;
-			for (let i = from; i <= to; i++) {
-				low = Math.min(low, bars[i].low);
-				high = Math.max(high, bars[i].high);
-			}
-			const rows = 24;
-			const step = (high - low) / rows;
-			const volumes = new Array(rows).fill(0);
-			for (let i = from; i <= to && step > 0; i++) {
-				const first = Math.min(rows - 1, Math.floor((bars[i].low - low) / step));
-				const last = Math.min(rows - 1, Math.floor((bars[i].high - low) / step));
-				for (let row = first; row <= last; row++) volumes[row] += bars[i].volume / (last - first + 1);
-			}
-			const peak = Math.max(...volumes);
+			const { low, high, step, volumes, peak } = profileData(bars, from, to, c.forHit);
 			const start = layer.pixelAt(from, low);
 			const end = layer.pixelAt(to, high);
 			if (!start || !end) return;
 			if (!(peak > 0)) {
-				layer.text(shape, '볼륨 프로필: 거래량 데이터 없음', start.x + 8, c.px[0].y - 7, style.color);
+				if (!c.forHit) layer.text(shape, '볼륨 프로필: 거래량 데이터 없음', start.x + 8, c.px[0].y - 7, style.color);
 				return;
 			}
 			const width = ends.length > 1 ? Math.max(40, end.x - start.x) : Math.min(size.width * 0.3, Math.max(60, end.x - start.x));
 			const series = layer.env.series();
+			let boundary = series.priceToCoordinate(low);
 			volumes.forEach((volume, row) => {
+				const bottom = boundary;
 				const top = series.priceToCoordinate(low + step * (row + 1));
-				const bottom = series.priceToCoordinate(low + step * row);
+				boundary = top;
 				if (top === null || bottom === null) return;
 				const most = volume === peak;
 				const bar = rectangle({ x: start.x, y: top + 0.5 }, { x: start.x + width * volume / peak, y: bottom - 0.5 });
-				shape.fills.push({ color: rgba(most ? '#f59e0b' : style.color, most ? 0.65 : 0.35), points: bar });
+				if (!c.forHit) shape.fills.push({ color: rgba(most ? '#f59e0b' : style.color, most ? 0.65 : 0.35), points: bar });
 				shape.areas.push(bar);
 				// 거래가 가장 많았던 가격대(POC)를 선으로 잇는다.
 				if (most) shape.paths.push({ color: '#f59e0b', width: 1, dash: 'dashed', points: [{ x: start.x, y: (top + bottom) / 2 }, { x: Math.max(end.x, start.x + width), y: (top + bottom) / 2 }] });
@@ -1141,11 +1225,13 @@ window.ChartDeskDrawings = (() => {
 			};
 			this.onDown = event => this.handleDown(event);
 			this.onMove = event => this.handleMove(event);
+			this.onContextMenu = event => this.handleContextMenu(event);
 			this.onDoubleClick = event => this.handleDoubleClick(event);
 			this.onTouch = event => this.handleTouch(event);
 			env.body.addEventListener('mousedown', this.onDown, true);
 			env.body.addEventListener('touchstart', this.onTouch, { capture: true, passive: false });
 			env.body.addEventListener('mousemove', this.onMove);
+			env.body.addEventListener('contextmenu', this.onContextMenu, true);
 			env.body.addEventListener('dblclick', this.onDoubleClick, true);
 		}
 
@@ -1192,7 +1278,7 @@ window.ChartDeskDrawings = (() => {
 		priceAxisViews() {
 			if (this.env.hidden()) return [];
 			return this.env.list()
-				.filter(drawing => ['hline', 'hray', 'cross'].includes(drawing.type))
+				.filter(drawing => !drawing.hidden && ['hline', 'hray', 'cross'].includes(drawing.type))
 				.map((drawing) => {
 					const price = drawing.points[0].p;
 					const y = this.env.series().priceToCoordinate(price);
@@ -1310,7 +1396,7 @@ window.ChartDeskDrawings = (() => {
 		// ----- 모양 만들기 -----
 
 		/** 작도 하나를 선, 면, 글자로 풀어낸다. 그리기와 맞히기 판정이 같은 결과를 쓴다. */
-		build(drawing, size) {
+		build(drawing, size, forHit = false) {
 			const shape = { paths: [], fills: [], labels: [], areas: [], handles: [], images: [] };
 			const tool = byId.get(drawing.tool);
 			const px = drawing.points.map(point => this.toPixel(point));
@@ -1323,7 +1409,7 @@ window.ChartDeskDrawings = (() => {
 				if (px.length > 1) shape.paths.push({ ...stroke, points: px });
 				return shape;
 			}
-			BUILDERS[drawing.type](this, { drawing, tool, style, stroke, px, points: drawing.points, shape, size });
+			BUILDERS[drawing.type](this, { drawing, tool, style, stroke, px, points: drawing.points, shape, size, forHit });
 			return shape;
 		}
 
@@ -1360,8 +1446,8 @@ window.ChartDeskDrawings = (() => {
 
 		/** 매수·매도 포지션은 한 번 눌러 진입가, 목표가, 손절가를 한꺼번에 놓는다. */
 		seed(tool, position) {
-			const direction = tool.style.side === 'short' ? 1 : -1;
 			const series = this.env.series();
+			const direction = (tool.style.side === 'short' ? 1 : -1) * (series.priceScale().options().invertScale ? -1 : 1);
 			const entry = this.anchorAt(position, false);
 			const far = this.anchorAt({ x: position.x + 170, y: position.y }, false);
 			const target = series.coordinateToPrice(position.y + direction * this.size.height * 0.18);
@@ -1439,9 +1525,15 @@ window.ChartDeskDrawings = (() => {
 			if (this.env.hidden()) return;
 			context.save();
 			for (const drawing of this.env.list()) {
+				if (drawing.hidden) continue;
 				const shape = this.build(drawing, size);
 				this.paint(context, shape);
-				if (drawing.id === this.selectedId) this.paintHandles(context, shape);
+				if (!this.drag?.preview && drawing.id === this.selectedId) this.paintHandles(context, shape, drawing.locked);
+			}
+			if (this.drag?.preview) {
+				const shape = this.build(this.drag.preview, size);
+				this.paint(context, shape);
+				this.paintHandles(context, shape);
 			}
 			if (this.transient) this.paint(context, this.build(this.transient, size));
 			if (this.draft) {
@@ -1455,7 +1547,9 @@ window.ChartDeskDrawings = (() => {
 			context.restore();
 		}
 
-		paintHandles(context, shape) {
+		paintHandles(context, shape, locked = false) {
+			context.save();
+			if (locked) context.globalAlpha *= 0.35;
 			for (const handle of shape.handles) {
 				context.beginPath();
 				context.arc(handle.x, handle.y, HANDLE_RADIUS, 0, Math.PI * 2);
@@ -1465,29 +1559,39 @@ window.ChartDeskDrawings = (() => {
 				context.lineWidth = 2;
 				context.stroke();
 			}
+			context.restore();
 		}
 
 		// ----- 맞히기 판정 -----
 
 		hits(shape, position) {
 			for (const path of shape.paths) {
+				const tolerance = HIT_DISTANCE + path.width / 2;
 				for (let i = 1; i < path.points.length; i++) {
-					if (distanceToSegment(position, path.points[i - 1], path.points[i]) <= HIT_DISTANCE + path.width / 2) return true;
+					const a = path.points[i - 1];
+					const b = path.points[i];
+					if (position.x < Math.min(a.x, b.x) - tolerance || position.x > Math.max(a.x, b.x) + tolerance
+						|| position.y < Math.min(a.y, b.y) - tolerance || position.y > Math.max(a.y, b.y) + tolerance) continue;
+					if (distanceToSegment(position, a, b) <= tolerance) return true;
 				}
 			}
 			return shape.areas.some(area => insidePolygon(position, area));
 		}
 
 		hitAt(position) {
+			if (this.env.hidden()) return null;
 			const list = this.env.list();
-			const selected = list.find(drawing => drawing.id === this.selectedId);
-			if (selected) {
-				const handles = this.build(selected, this.size).handles;
-				const handle = handles.findIndex(point => Math.hypot(point.x - position.x, point.y - position.y) <= HANDLE_RADIUS + 3);
-				if (handle >= 0) return { drawing: selected, handle };
-			}
+			let profileCheck;
 			for (let i = list.length - 1; i >= 0; i--) {
-				if (this.hits(this.build(list[i], this.size), position)) return { drawing: list[i], handle: -1 };
+				const drawing = list[i];
+				if (drawing.hidden) continue;
+				const forHit = drawing.type === 'profile' ? (profileCheck ??= new ProfileCheck()) : true;
+				const shape = this.build(drawing, this.size, forHit);
+				if (drawing.id === this.selectedId) {
+					const handle = shape.handles.findIndex(point => Math.hypot(point.x - position.x, point.y - position.y) <= HANDLE_RADIUS + 3);
+					if (handle >= 0) return { drawing, handle };
+				}
+				if (this.hits(shape, position)) return { drawing, handle: -1 };
 			}
 			return null;
 		}
@@ -1521,7 +1625,36 @@ window.ChartDeskDrawings = (() => {
 			event.preventDefault();
 			this.env.activate();
 			this.select(hit.drawing.id);
-			this.startDrag(hit, position);
+			const duplicate = event.ctrlKey || event.metaKey;
+			if (!hit.drawing.locked || duplicate) this.startDrag(hit, position, duplicate);
+		}
+
+		handleContextMenu(event) {
+			if (!this.env.surface.contains(event.target)) return;
+			const { clientX: x, clientY: y } = event;
+			const chartPanes = this.env.chart.panes();
+			const index = chartPanes.findIndex(pane => {
+				const rect = pane.getHTMLElement()?.getBoundingClientRect();
+				return rect && y >= rect.top && y < rect.bottom;
+			});
+			if (index < 0) return;
+			event.preventDefault();
+			event.stopPropagation();
+			this.env.activate();
+			const rect = this.env.surface.getBoundingClientRect();
+			const axis = chartPanes[index].priceScale('right');
+			if (x >= rect.right - axis.width()) {
+				const localY = y - chartPanes[index].getHTMLElement().getBoundingClientRect().top;
+				this.env.openAxisMenu(x, y, index, axis, localY);
+				return;
+			}
+			const position = index === 0 && this.localPosition(event);
+			const hit = position && this.hitAt(position);
+			if (hit) {
+				this.select(hit.drawing.id);
+				this.env.openMenu(x, y, hit.drawing);
+			}
+			else this.env.openChartMenu(x, y);
 		}
 
 		place(tool, position, clicks = 1) {
@@ -1535,7 +1668,7 @@ window.ChartDeskDrawings = (() => {
 			if (!anchor) return;
 			if (!this.draft) {
 				this.draft = {
-					id: Math.random().toString(36).slice(2, 10),
+					id: drawingId(),
 					type: tool.type,
 					tool: tool.id,
 					points: [],
@@ -1558,7 +1691,7 @@ window.ChartDeskDrawings = (() => {
 					this.redraw();
 				}, () => (this.draft.points.length > 1 ? this.commit() : this.cancel()));
 			}
-			else if (tool.points !== 'many' && this.draft.points.length >= tool.points) {
+			else if (tool.points !== 'many' && this.draft.points.length >= (tool.placementPoints ?? tool.points)) {
 				this.commit();
 			}
 			this.redraw();
@@ -1620,14 +1753,35 @@ window.ChartDeskDrawings = (() => {
 		}
 
 		cancel() {
+			this.drag?.cancelDuplicate?.();
 			this.draft = null;
 			this.cursorAnchor = null;
 			this.transient = null;
 			this.redraw();
 		}
 
-		startDrag(hit, position) {
-			const { drawing, handle } = hit;
+		makeCopy(source, offset = 0) {
+			const copy = structuredClone(source);
+			copy.id = drawingId();
+			if (offset) {
+				for (const point of copy.points) {
+					const logical = this.logicalOfTime(point.t);
+					point.t = logical === null ? point.t + offset : this.timeOfLogical(logical + offset);
+				}
+				// 수평선은 시각만 바꾸면 포개지므로 화면에서도 조금 띄운다.
+				if (copy.type === 'hline') {
+					const series = this.env.series();
+					const point = copy.points[0];
+					const y = series?.priceToCoordinate(point.p);
+					if (Number.isFinite(y)) point.p = series.coordinateToPrice(y - 4 * offset) ?? point.p;
+				}
+			}
+			return copy;
+		}
+
+		startDrag(hit, position, duplicate = false) {
+			let drawing = hit.drawing;
+			const handle = duplicate ? -1 : hit.handle;
 			const startLogical = this.logicalOfX(position.x);
 			const startPrice = this.env.series().coordinateToPrice(position.y);
 			const origin = drawing.points.map(point => ({ logical: this.logicalOfTime(point.t), p: point.p }));
@@ -1636,6 +1790,7 @@ window.ChartDeskDrawings = (() => {
 			const free = tool.points === 'free' || tool.loose === true;
 			let moved = false;
 			this.track((moveEvent) => {
+				if (drawing.locked && !duplicate) return;
 				const next = this.localPosition(moveEvent, false);
 				if (!next) return;
 				if (handle >= 0) {
@@ -1647,32 +1802,51 @@ window.ChartDeskDrawings = (() => {
 					const logical = this.logicalOfX(next.x);
 					const price = this.env.series().coordinateToPrice(next.y);
 					if (logical === null || price === null) return;
+					if (duplicate && !moved) {
+						if (Math.hypot(next.x - position.x, next.y - position.y) < 3) return;
+						drawing = this.makeCopy(drawing);
+						// 마우스를 놓기 전에는 저장 목록과 되돌리기 기록에 넣지 않는다.
+						this.drag.preview = drawing;
+					}
 					const shift = free ? logical - startLogical : Math.round(logical - startLogical);
 					drawing.points = origin.map(point => ({ t: this.timeOfLogical(point.logical + shift), p: point.p + price - startPrice }));
 				}
 				moved = true;
-				this.env.changed(false);
+				if (duplicate) this.redraw();
+				else this.env.changed(false);
 			}, () => {
-				if (moved) this.env.changed(true);
+				if (!moved) return;
+				if (duplicate) {
+					this.env.list().push(drawing);
+					this.select(drawing.id);
+				}
+				this.env.changed(true);
 			});
+			if (duplicate) this.drag.cancelDuplicate = () => {
+				this.drag.stop();
+				this.redraw();
+			};
 		}
 
 		/** 버튼(손가락)을 뗄 때까지 창 전체에서 마우스(손가락)를 따라간다. */
 		track(onMove, onEnd) {
-			this.drag = true;
 			const onTouchMove = (event) => {
 				event.preventDefault();
 				if (event.touches.length === 1) onMove(event.touches[0]);
 			};
-			const end = () => {
+			const stop = () => {
 				window.removeEventListener('mousemove', onMove, true);
 				window.removeEventListener('mouseup', end, true);
 				window.removeEventListener('touchmove', onTouchMove, true);
 				window.removeEventListener('touchend', end, true);
 				window.removeEventListener('touchcancel', end, true);
 				this.drag = null;
+			};
+			const end = () => {
+				stop();
 				onEnd();
 			};
+			this.drag = { stop };
 			window.addEventListener('mousemove', onMove, true);
 			window.addEventListener('mouseup', end, true);
 			window.addEventListener('touchmove', onTouchMove, { capture: true, passive: false });
@@ -1726,7 +1900,7 @@ window.ChartDeskDrawings = (() => {
 			event.stopPropagation();
 			event.preventDefault();
 			this.select(hit.drawing.id);
-			this.env.openSettings(hit.drawing);
+			if (!hit.drawing.locked) this.env.openSettings(hit.drawing);
 		}
 
 		select(id) {
@@ -1740,9 +1914,11 @@ window.ChartDeskDrawings = (() => {
 		}
 
 		destroy() {
+			this.drag?.stop();
 			this.env.body.removeEventListener('mousedown', this.onDown, true);
 			this.env.body.removeEventListener('touchstart', this.onTouch, true);
 			this.env.body.removeEventListener('mousemove', this.onMove);
+			this.env.body.removeEventListener('contextmenu', this.onContextMenu, true);
 			this.env.body.removeEventListener('dblclick', this.onDoubleClick, true);
 		}
 	}

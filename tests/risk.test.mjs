@@ -2,7 +2,7 @@
 // 실제 OKX·야후로 나가지 않는다. fetch를 가짜로 바꿔 주소별로 답한다.
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { breakerStep, breakerLimit, breakerView, createScreener, dayOf, livePreview } from '../screener.mjs';
+import { breakerStep, breakerLimit, breakerView, createScreener, dayOf, livePreview } from '../personal/screener.mjs';
 
 const DAY = 86400;
 const key = (name) => ({ key: `KEY-${name}`, secret: `SECRET-${name}`, passphrase: `PASS-${name}` });

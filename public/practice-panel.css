@@ -1,0 +1,74 @@
+/* 설정 대화상자의 lab-body가 스크롤을 맡는다. 계좌 카드와 독립된 패널이다. */
+.practice-panel {
+	min-width: 0;
+	margin-top: 12px;
+	font-size: 13px;
+	font-variant-numeric: tabular-nums;
+	line-height: 1.5;
+	overflow-wrap: anywhere;
+	word-break: keep-all;
+}
+.practice-panel :is(h3, p, ol) { margin: 0; }
+.practice-panel h3 { font-size: 15px; }
+.practice-panel .practice-hint { color: var(--muted); font-size: 12px; }
+.practice-panel :is(.practice-warning, [role="alert"]) { color: var(--bad); }
+.practice-panel :is(p, div):empty { display: none; }
+.practice-panel .practice-body,
+.practice-panel .practice-stack,
+.practice-panel .practice-review {
+	display: grid;
+	grid-template-columns: minmax(0, 1fr);
+	gap: 8px;
+}
+.practice-panel .practice-body { margin-top: 12px; }
+.practice-panel .practice-grid,
+.practice-panel .practice-metrics {
+	display: grid;
+	grid-template-columns: repeat(auto-fit, minmax(min(100%, 134px), 1fr));
+	align-items: end;
+	gap: 8px;
+	margin: 0;
+}
+.practice-panel .practice-metrics { align-items: start; }
+.practice-panel dd { margin: 0; font-weight: 500; user-select: text; }
+.practice-panel .practice-row {
+	display: flex;
+	align-items: center;
+	justify-content: space-between;
+	flex-wrap: wrap;
+	gap: 6px;
+}
+.practice-panel .practice-row span { flex: 1 1 154px; }
+.practice-panel :is(.practice-quote, .practice-review) {
+	background: var(--panel-2);
+	padding: 12px;
+	border-radius: var(--radius);
+}
+.practice-panel .practice-review { border: 1px solid var(--accent); }
+.practice-panel .practice-price { display: block; font-size: 20px; user-select: text; }
+.practice-panel .practice-quote > :last-child { margin-top: 8px; width: 100%; }
+.practice-panel label { display: grid; gap: 4px; min-width: 0; }
+.practice-panel :is(button, select, input[type="number"]) {
+	box-sizing: border-box;
+	min-width: 0;
+	min-height: 36px;
+	white-space: normal;
+}
+.practice-panel :is(select, input[type="number"]) { width: 100%; }
+.practice-panel button:not(.primary) { border-color: var(--border); }
+.practice-panel details { border-top: 1px solid var(--border); min-width: 0; }
+.practice-panel summary {
+	padding: 8px 0;
+	font-weight: 500;
+	cursor: pointer;
+}
+.practice-panel details > :not(summary) + * { margin-top: 8px; }
+.practice-panel ol { list-style: none; padding: 0; user-select: text; }
+.practice-panel li { padding: 6px 0; }
+.practice-panel li + li { border-top: 1px solid var(--border); }
+.practice-panel :is(button, input, select, summary, [tabindex]) { scroll-margin-block: 12px; }
+@media (max-width: 599px) {
+	.practice-panel :is(button, select, input[type="number"], summary) { min-height: 44px; }
+	.practice-panel :is(select, input[type="number"]) { font-size: 16px; }
+	.practice-panel summary { padding: 12px 0; }
+}

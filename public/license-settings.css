@@ -1,0 +1,47 @@
+.license-settings {
+	min-width: 0;
+	overflow-wrap: anywhere;
+	line-height: 1.5;
+}
+.license-settings .service-heading { flex-wrap: wrap; }
+.license-settings button,
+.license-settings input { min-height: 34px; }
+.license-settings button { padding: 4px 12px; }
+.license-settings .hint:empty { display: none; }
+.license-settings .license-warning,
+.license-settings [aria-invalid="true"] { color: var(--bad); }
+.license-settings .license-warning { margin-top: 8px; }
+.license-entry,
+.license-check,
+.license-row {
+	display: grid;
+	grid-template-columns: minmax(0, 1fr) auto;
+	gap: 8px;
+	align-items: center;
+}
+.license-entry { margin-top: 12px; align-items: end; }
+.license-settings .service-heading > span:last-child,
+.license-version { color: var(--muted); font-size: 12px; font-weight: normal; }
+.license-settings .connection-state.connected { color: var(--ok); }
+.license-list { margin-top: 12px; }
+.license-row { padding: 12px 0; border-top: 1px solid var(--border); }
+.license-version { margin-left: 8px; }
+.license-confirm {
+	grid-column: 1 / -1;
+	display: flex;
+	flex-wrap: wrap;
+	justify-content: flex-end;
+	gap: 8px;
+	padding: 8px;
+	background: var(--panel-2);
+	border-radius: var(--radius);
+}
+.license-confirm .hint { flex: 1 0 100%; color: var(--text); }
+.license-remove { color: var(--bad); }
+@media (max-width: 599px) {
+	.license-settings button,
+	.license-settings input { min-height: 44px; }
+	.license-entry,
+	.license-check { grid-template-columns: minmax(0, 1fr); }
+	.license-settings input { font-size: 16px; }
+}

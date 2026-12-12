@@ -3,6 +3,8 @@ package com.sunya0804.chartdesk;
 import android.content.Context;
 import android.content.SharedPreferences;
 import android.content.res.AssetManager;
+import android.util.JsonReader;
+import android.util.JsonToken;
 
 import org.json.JSONArray;
 import org.json.JSONException;
@@ -12,6 +14,7 @@ import java.io.ByteArrayOutputStream;
 import java.io.IOException;
 import java.io.InputStream;
 import java.io.OutputStream;
+import java.io.StringReader;
 import java.net.HttpURLConnection;
 import java.net.InetAddress;
 import java.net.ServerSocket;
@@ -20,6 +23,7 @@ import java.net.URL;
 import java.net.URLDecoder;
 import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.Collections;
 import java.util.HashMap;
 import java.util.LinkedHashMap;
@@ -37,7 +41,13 @@ import java.util.regex.Pattern;
 final class LocalServer {
     // 웹뷰의 저장소(localStorage)는 주소의 포트마다 따로라서 포트를 고정한다. 다른 앱이 쓰고 있으면 다음 번호를 쓴다.
     private static final int[] PORTS = { 47380, 47381, 47382, 47383 };
+    // 판매판은 IndexedDB 기기 키의 origin을 유지해야 하므로 점유 시에도 다른 포트로 바꾸지 않는다.
+    private static final int[] MARKET_PORTS = { 47383 };
     static final String COOKIE = "chartdesk_token";
+    private static final String EXCHANGE = "/api/exchange/";
+    private static final String PRACTICE = "/api/practice-quote/";
+    private static final Pattern JSON_TYPE = Pattern.compile(
+        "application/json(?:\\s*;\\s*charset\\s*=\\s*(?:utf-8|\"utf-8\"))?", Pattern.CASE_INSENSITIVE);
 
     private static final Map<String, String> TYPES = new HashMap<>();
     static {
@@ -47,6 +57,7 @@ final class LocalServer {
         TYPES.put("svg", "image/svg+xml");
         TYPES.put("json", "application/json; charset=utf-8");
         TYPES.put("png", "image/png");
+        TYPES.put("woff2", "font/woff2");
     }
 
     // 대신 불러 줄 수 있는 주소. 여기에 없는 호스트나 경로는 거절한다.
@@ -58,6 +69,7 @@ final class LocalServer {
     };
 
     private final AssetManager assets;
+    private final Context appContext;
     private final SharedPreferences keys;
     private final SharedPreferences notifyPrefs;
     private final SharedPreferences okxPrefs;
@@ -67,6 +79,7 @@ final class LocalServer {
     private int port;
 
     LocalServer(Context context, String token) {
+        this.appContext = context.getApplicationContext();
         this.assets = context.getAssets();
         this.keys = context.getSharedPreferences("ai-keys", Context.MODE_PRIVATE);
         this.notifyPrefs = context.getSharedPreferences("notify", Context.MODE_PRIVATE);
@@ -74,9 +87,9 @@ final class LocalServer {
         this.token = token;
     }
 
-    int start() throws IOException {
+    int start(boolean market) throws IOException {
         IOException last = null;
-        for (int candidate : PORTS) {
+        for (int candidate : market ? MARKET_PORTS : PORTS) {
             try {
                 socket = new ServerSocket(candidate, 50, InetAddress.getByName("127.0.0.1"));
                 port = candidate;
@@ -114,9 +127,14 @@ final class LocalServer {
     private static final class Request {
         String method;
         String path;
+        boolean invalidExchangeRequest;
         final Map<String, String> query = new HashMap<>();
         final Map<String, String> headers = new HashMap<>();
         byte[] body = new byte[0];
+
+        boolean exchangeRequest() {
+            return path.startsWith(EXCHANGE) || path.startsWith(PRACTICE);
+        }
 
         JSONObject json() throws JSONException {
             return new JSONObject(new String(body, StandardCharsets.UTF_8));
@@ -136,7 +154,13 @@ final class LocalServer {
     private void serve(Socket client) {
         try (Socket ignored = client; InputStream in = client.getInputStream(); OutputStream out = client.getOutputStream()) {
             client.setSoTimeout(30000);
-            Request request = read(in);
+            Request request;
+            try {
+                request = read(in);
+            } catch (IllegalArgumentException malformedUrl) {
+                sendJson(out, 400, error("잘못된 요청입니다"));
+                return;
+            }
             if (request == null) return;
             client.setSoTimeout(0);
             try {
@@ -146,6 +170,7 @@ final class LocalServer {
             } catch (JSONException error) {
                 sendJson(out, 400, error("잘못된 요청입니다"));
             } catch (IOException error) {
+                if (request.exchangeRequest()) return; // 응답 소켓이 닫혔다.
                 sendJson(out, 502, error(String.valueOf(error.getMessage())));
             }
         } catch (IOException ignored) {
@@ -171,7 +196,11 @@ final class LocalServer {
         String target = first[1];
         int mark = target.indexOf('?');
         request.path = URLDecoder.decode(mark < 0 ? target : target.substring(0, mark), "UTF-8");
-        if (mark >= 0) {
+        boolean exchange = request.exchangeRequest();
+        if (exchange) {
+            request.invalidExchangeRequest = !target.equals(request.path) || first.length != 3
+                || !("HTTP/1.1".equals(first[2]) || "HTTP/1.0".equals(first[2]));
+        } else if (mark >= 0) {
             for (String pair : target.substring(mark + 1).split("&")) {
                 if (pair.isEmpty()) continue;
                 int equals = pair.indexOf('=');
@@ -181,19 +210,40 @@ final class LocalServer {
         }
         for (int i = 1; i < lines.length; i++) {
             int colon = lines[i].indexOf(':');
-            if (colon > 0) request.headers.put(lines[i].substring(0, colon).trim().toLowerCase(Locale.ROOT), lines[i].substring(colon + 1).trim());
+            if (colon <= 0) {
+                request.invalidExchangeRequest = true;
+                continue;
+            }
+            String name = lines[i].substring(0, colon).trim().toLowerCase(Locale.ROOT);
+            String previous = request.headers.put(name, lines[i].substring(colon + 1).trim());
+            if (exchange && (previous != null || name.length() != colon || lines[i].indexOf('\0') >= 0
+                    || lines[i].indexOf('\r') >= 0 || lines[i].indexOf('\n') >= 0)) {
+                request.invalidExchangeRequest = true;
+            }
         }
         int length = 0;
         try {
             length = Integer.parseInt(request.headers.getOrDefault("content-length", "0"));
         } catch (NumberFormatException ignored) {
+            request.invalidExchangeRequest = true;
+        }
+        if (exchange && (request.invalidExchangeRequest || request.headers.containsKey("transfer-encoding")
+                || !request.headers.getOrDefault("content-length", "0").matches("[0-9]+")
+                || length < 0 || length > 8192
+                || (length != 0 && (request.path.startsWith(PRACTICE) || !"POST".equals(request.method))))) {
+            request.invalidExchangeRequest = true;
+            return request;
         }
         if (length < 0 || length > 2_000_000) return null;
         request.body = new byte[length];
         int read = 0;
         while (read < length) {
             int n = in.read(request.body, read, length - read);
-            if (n < 0) return null;
+            if (n < 0) {
+                if (!exchange) return null;
+                request.invalidExchangeRequest = true;
+                return request;
+            }
             read += n;
         }
         return request;
@@ -233,6 +283,18 @@ final class LocalServer {
             serveFile(request, out);
             return;
         }
+        if (request.path.startsWith(EXCHANGE)) {
+            try {
+                sendJson(out, 200, exchangeAccount(request));
+            } finally {
+                Arrays.fill(request.body, (byte) 0);
+            }
+            return;
+        }
+        if (request.path.startsWith(PRACTICE)) {
+            sendJson(out, 200, practiceQuote(request));
+            return;
+        }
         if (!authorized(request)) throw new Failure(403, "허용되지 않은 요청입니다");
         if (request.path.equals("/api/proxy") && request.method.equals("GET")) {
             proxy(request.query.getOrDefault("url", ""), out);
@@ -258,11 +320,152 @@ final class LocalServer {
     private boolean authorized(Request request) {
         String origin = request.headers.get("origin");
         if (origin != null && !origin.equals("http://127.0.0.1:" + port)) return false;
+        boolean found = false;
         for (String part : request.headers.getOrDefault("cookie", "").split(";")) {
             String[] pair = part.trim().split("=", 2);
-            if (pair.length == 2 && pair[0].equals(COOKIE) && pair[1].equals(token)) return true;
+            if (pair.length != 2 || !pair[0].equals(COOKIE)) continue;
+            if (request.exchangeRequest() && (found || !pair[1].equals(token))) return false;
+            found |= pair[1].equals(token);
         }
-        return false;
+        return found;
+    }
+
+    private JSONObject practiceQuote(Request request) throws Failure {
+        if (request.invalidExchangeRequest) throw new Failure(400, "잘못된 시세 요청입니다");
+        if (!authorized(request) || !("127.0.0.1:" + port).equals(request.headers.get("host"))
+                || !"1".equals(request.headers.get("x-chartdesk-practice"))) {
+            throw new Failure(403, "허용되지 않은 요청입니다");
+        }
+        if (!"GET".equals(request.method)) throw new Failure(405, "허용되지 않은 요청 방식입니다");
+        JSONObject quote;
+        try {
+            quote = PracticeQuote.read(request.path.substring(PRACTICE.length()));
+        } catch (java.net.SocketTimeoutException timeout) {
+            throw new Failure(504, "시세 조회 시간이 초과되었습니다");
+        } catch (Exception failure) {
+            throw new Failure(502, "시세를 확인할 수 없습니다. 잠시 후 다시 시도해 주세요");
+        }
+        if (quote == null) throw new Failure(404, "지원하지 않는 거래소 또는 시장입니다");
+        return quote;
+    }
+
+    // 거래소 계좌는 스크리너의 키·캐시와 공유하지 않는다. 일반 GET에는 Origin이 없을 수 있다.
+    private JSONObject exchangeAccount(Request request) throws Failure {
+        if (request.invalidExchangeRequest) throw new Failure(400, "잘못된 요청입니다");
+        String host = "127.0.0.1:" + port;
+        boolean get = "GET".equals(request.method);
+        boolean post = "POST".equals(request.method);
+        boolean delete = "DELETE".equals(request.method);
+        if (!authorized(request) || !host.equals(request.headers.get("host"))
+                || !"1".equals(request.headers.get("x-chartdesk-account"))
+                || (!get && !("http://" + host).equals(request.headers.get("origin")))) {
+            throw new Failure(403, "허용되지 않은 요청입니다");
+        }
+        try {
+            String[] path = request.path.substring(EXCHANGE.length()).split("/", -1);
+            String id = path[0];
+            OkxAccountStore live = OkxAccountStore.find(id, "live");
+            if (live == null || path.length > 2) throw new Failure(404, "없는 주소입니다");
+            if (path.length == 1) {
+                if (!get) throw new Failure(405, "허용되지 않은 요청 방식입니다");
+                OkxAccountStore demo = OkxAccountStore.find(id, "demo");
+                return new JSONObject().put("storage", "device")
+                    .put("demo", new JSONObject().put("connected", demo != null && demo.connected(appContext)))
+                    .put("live", new JSONObject().put("connected", live.connected(appContext)));
+            }
+            OkxAccountStore store = OkxAccountStore.find(id, path[1]);
+            if (store == null) throw new Failure(404, "없는 주소입니다");
+            if (!get && !post && !delete) {
+                throw new Failure(405, "허용되지 않은 요청 방식입니다");
+            }
+            long revision = store.revision();
+            JSONObject input = post ? exchangeCredentials(request, store) : null;
+            synchronized (store) {
+                // 대기 중 다른 연결이 저장되거나 해제된 경우 오래된 POST를 적용하지 않는다.
+                if (post && revision != store.revision()) {
+                    throw new Failure(409, "계좌 연결 상태가 바뀌었습니다. 다시 확인해 주세요");
+                }
+                if (delete) store.clear(appContext);
+                if (delete || (get && !store.connected(appContext))) {
+                    JSONObject result = new JSONObject().put("mode", store.mode).put("connected", false);
+                    if (!"okx".equals(id)) result.put("exchange", id);
+                    return result;
+                }
+                JSONObject credentials = post ? input : store.load(appContext);
+                JSONObject result = ExchangeRegistry.read(store, credentials);
+                if (post) store.save(appContext, credentials);
+                return result;
+            }
+        } catch (OkxAccountReader.ReadException failure) {
+            throw new Failure(failure.status, failure.getMessage());
+        } catch (ExchangeHttp.Failure failure) {
+            // 외부 예외의 메시지나 원문을 응답에 넣지 않는다.
+            int status = failure.status >= 400 && failure.status <= 599 ? failure.status : 502;
+            String message = switch (status) {
+                case 401, 403 -> "계좌 유형과 API 키의 읽기 전용 권한을 확인하세요";
+                case 429 -> "요청이 많습니다. 잠시 후 다시 시도해 주세요";
+                case 504 -> "거래소 계좌 조회 시간이 초과되었습니다";
+                default -> "거래소 계좌를 조회할 수 없습니다. 연결 정보와 조회 범위를 확인하세요";
+            };
+            throw new Failure(status, message);
+        } catch (Failure failure) {
+            throw failure;
+        } catch (Exception failure) {
+            throw new Failure(500, "기기에서 거래소 계좌를 처리할 수 없습니다");
+        }
+    }
+
+    // Android JsonReader가 허용하는 대문자 불리언, 문자열 안의 생 제어문자와 임의 이스케이프를 거른다.
+    private static boolean validExchangeTokens(String body) {
+        boolean quoted = false;
+        for (int i = 0; i < body.length(); i++) {
+            char c = body.charAt(i);
+            if (c == '"') {
+                quoted = !quoted;
+            } else if (quoted) {
+                if (c < 0x20) return false;
+                if (c == '\\' && (++i == body.length() || "\"\\/bfnrtu".indexOf(body.charAt(i)) < 0)) return false;
+            } else if ("{}:, \r\n\t".indexOf(c) < 0) {
+                if (body.startsWith("true", i)) i += 3;
+                else if (body.startsWith("false", i)) i += 4;
+                else return false;
+            }
+        }
+        return !quoted;
+    }
+
+    private static JSONObject exchangeCredentials(Request request, OkxAccountStore store) throws Failure {
+        if (!JSON_TYPE.matcher(request.headers.getOrDefault("content-type", "")).matches()) {
+            throw new Failure(415, "JSON 형식으로 요청하세요");
+        }
+        // JSONObject(String)의 느슨한 문법과 중복 필드 덮어쓰기를 피한다.
+        JSONObject fields = new JSONObject();
+        String body = new String(request.body, StandardCharsets.UTF_8);
+        if (!validExchangeTokens(body)) throw new Failure(400, "JSON 형식을 확인하세요");
+        try (JsonReader reader = new JsonReader(new StringReader(body))) {
+            reader.beginObject();
+            while (reader.hasNext()) {
+                String name = reader.nextName();
+                if (fields.has(name)) throw new IOException();
+                if (name.equals("readOnlyConfirmed") || name.equals("includeFutures")) {
+                    if (reader.peek() != JsonToken.BOOLEAN) throw new IOException();
+                    fields.put(name, reader.nextBoolean());
+                } else {
+                    if (!(name.equals("key") || name.equals("secret") || name.equals("passphrase"))
+                            || reader.peek() != JsonToken.STRING) throw new IOException();
+                    fields.put(name, reader.nextString());
+                }
+            }
+            reader.endObject();
+            if (reader.peek() != JsonToken.END_DOCUMENT) throw new IOException();
+            if (!"okx".equals(store.exchange) && !Boolean.TRUE.equals(fields.remove("readOnlyConfirmed"))) {
+                throw new Failure(400, "읽기 전용 API 키인지 확인해 주세요");
+            }
+            if (!ExchangeRegistry.validCredentials(store, fields)) throw new IOException();
+            return fields;
+        } catch (IOException | JSONException | IllegalStateException | NumberFormatException malformed) {
+            throw new Failure(400, "API 키와 계좌 연결 입력값을 확인하세요");
+        }
     }
 
     private void serveFile(Request request, OutputStream out) throws IOException {

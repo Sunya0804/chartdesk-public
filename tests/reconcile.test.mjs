@@ -2,8 +2,8 @@
 // 실제 OKX·야후·바이낸스로 나가지 않는다. fetch를 가짜로 바꿔 주소별로 답한다.
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { createScreener, dayOf } from '../screener.mjs';
-import { evaluateCoins, BAR } from '../screener-coins.mjs';
+import { createScreener, dayOf } from '../personal/screener.mjs';
+import { evaluateCoins, BAR } from '../personal/screener-coins.mjs';
 
 const DAY = 86400;
 const key = (name) => ({ key: `KEY-${name}`, secret: `SECRET-${name}`, passphrase: `PASS-${name}` });

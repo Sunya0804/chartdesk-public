@@ -11,6 +11,7 @@ function setup(platform, saved) {
 	const calls = [], stored = new Map(saved === undefined ? [] : [['chartdesk-notify-device', saved]]);
 	let status = { telegram: { connected: true, token: true, hint: '…1234', chatId: '42', chatName: '내 대화' }, discord: { connected: false, hint: '' } };
 	let failure = null;
+	if (platform === 'desktop') status.webhook = { supported: true, connected: false, hint: '' };
 	const ctx = vm.createContext({ window: { chartdeskApp: { platform } }, el, toast() {},
 		localStorage: { getItem: key => stored.get(key) ?? null, setItem: (key, value) => stored.set(key, value) },
 		fetch: async (url, options) => {
@@ -22,6 +23,7 @@ function setup(platform, saved) {
 				if (body.telegram?.chatId !== undefined) status.telegram.chatId = body.telegram.chatId;
 				status.telegram.connected = Boolean(status.telegram.token && status.telegram.chatId);
 				if (body.discord?.webhook !== undefined) status.discord = { connected: Boolean(body.discord.webhook), hint: body.discord.webhook ? '…abcd' : '' };
+				if (body.webhook?.url !== undefined) status.webhook.connected = Boolean(body.webhook.url);
 			}
 			if (url.endsWith('/find-chat')) status.telegram = { ...status.telegram, chatId: '99', chatName: '찾은 대화', connected: status.telegram.token };
 			const result = /\/(test|send)$/.test(url) ? { telegram: 'ok', discord: 'off' } : structuredClone(status);
@@ -45,11 +47,30 @@ test('알림 입력에 보이는 라벨을 붙이고 저장 응답으로 서비�
 		assert.equal(field.children[0].textContent, label);
 	}
 	const badges = all(box, n => n.tag === 'h3').map(n => n.children[1]);
-	assert.deepEqual(badges.map(n => n.textContent), ['연결됨', '미연결']);
+	assert.deepEqual(badges.map(n => n.textContent), ['연결됨', '미연결', '미연결']);
 	await button(fieldRow(box, '텔레그램 봇 토큰'), '지우기').emit('click');
 	input(box, '디스코드 웹후크 주소').value = 'webhook';
 	await button(fieldRow(box, '디스코드 웹후크 주소'), '저장').emit('click');
-	assert.deepEqual(badges.map(n => n.textContent), ['미연결', '연결됨']);
+	assert.deepEqual(badges.map(n => n.textContent), ['미연결', '연결됨', '미연결']);
+});
+
+test('차트 웹훅은 보호 저장이 가능한 환경에서만 표시하고 URL을 다시 보여 주지 않는다', async () => {
+	for (const platform of ['desktop', 'android']) {
+		const app = setup(platform);
+		await app.run('notifyReady');
+		const box = app.run('notifySection()');
+		const group = box.children.find(n => all(n, child => child['aria-label'] === '차트 웹훅 주소').length);
+		assert.equal(group.hidden, platform === 'android');
+		if (group.hidden) continue;
+		const url = input(box, '차트 웹훅 주소');
+		url.value = 'https://example.org/chart';
+		await button(group, '저장').emit('click');
+		assert.deepEqual(app.calls.at(-1).body, { webhook: { url: 'https://example.org/chart' } });
+		assert.equal(url.value, '');
+		assert.equal(url.placeholder, '저장됨 ••••');
+		await button(group, '지우기').emit('click');
+		assert.equal(app.calls.at(-1).body.webhook.url, '');
+	}
 });
 
 test('PC 기본 켬·안드로이드 기본 끔, 기기 선택은 동기화 범위 밖에 저장', async () => {

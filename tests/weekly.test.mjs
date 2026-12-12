@@ -1,7 +1,7 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { BACKTEST, closedPositions, tradeOf, ledgerOf, weekSlot, weeklyLines } from '../screener-weekly.mjs';
-import { createScreener } from '../screener.mjs';
+import { BACKTEST, closedPositions, tradeOf, ledgerOf, weekSlot, weeklyLines } from '../personal/screener-weekly.mjs';
+import { createScreener } from '../personal/screener.mjs';
 
 const utc = (day, hour = 0, minute = 0) => Date.UTC(2026, 11, day, hour, minute);
 const NOW = utc(13, 23, 30); // 한국 시간 2026-12-14(월) 08:30

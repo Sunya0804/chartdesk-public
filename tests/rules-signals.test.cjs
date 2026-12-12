@@ -6,7 +6,7 @@ const vm = require('node:vm');
 
 const root = path.resolve(__dirname, '..');
 const context = vm.createContext({ window: {} });
-for (const file of ['indicators.js', 'rules.js']) vm.runInContext(fs.readFileSync(path.join(root, 'public', file), 'utf8'), context);
+for (const file of ['indicators.js', 'personal/indicators.js', 'rules.js', 'personal/rules.js']) vm.runInContext(fs.readFileSync(path.join(root, 'public', file), 'utf8'), context);
 const IND = context.window.ChartDeskIndicators;
 const RULES = context.window.ChartDeskRules;
 const plain = value => JSON.parse(JSON.stringify(value));
@@ -184,7 +184,7 @@ test('기존 조건 알림 경로가 마감된 UT 신호를 평가하고 중복 
 	const data = bars(640), up = RULES.evaluator(data).truth(signal('utbot'));
 	const end = up.findLastIndex(Boolean), chosen = data.slice(0, end + 1), fired = [];
 	const ctx = vm.createContext({ RULES, state: { alerts: [{ kind: 'cond', active: true, cond: signal('utbot'), symbol: 'TEST:UT', interval: '1h', createdAt: 0 }] },
-		TZ_OFFSET: 0, INTERVAL_SECONDS: { '1h': 3600 }, loadBars: async () => ({ bars: chosen }), symbolInfo: () => ({}),
+		alertSync: null, TZ_OFFSET: 0, INTERVAL_SECONDS: { '1h': 3600 }, loadBars: async () => ({ bars: chosen }), symbolInfo: () => ({}),
 		intervalLabel: () => '1시간', formatPrice: String, alertsChanged() {}, fire: (...args) => fired.push(args) });
 	const src = fs.readFileSync(path.join(root, 'public/app.js'), 'utf8');
 	vm.runInContext(src.slice(src.indexOf('\tconst nextCondCheck ='), src.indexOf('\n\tfunction announceAlert')), ctx);

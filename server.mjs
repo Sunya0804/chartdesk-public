@@ -7,7 +7,15 @@ import { appendFile, copyFile, mkdir, readFile, rename, rm, writeFile } from "no
 import { homedir, tmpdir } from "node:os";
 import { delimiter, dirname, extname, join, normalize, resolve, sep } from "node:path";
 import { fileURLToPath } from "node:url";
-import { breakerView, checkReadKey, checkTradeKey, createScreener, demoAccount, EXPOSURES, exposureOf, LIVE_LIMITS, livePreview, PRESETS, readAccountStatus, SECTORS, STRATEGIES } from "./screener.mjs";
+import { createAlertMonitor } from "./desktop/alert-monitor.mjs";
+import { createAlertEvaluator } from "./desktop/alert-evaluator.mjs";
+import { AccountReadError, readOkxAccount } from "./desktop/exchange-account.mjs";
+// 개인 기능(전략 스크리너·자동매매)은 personal/에 있다. 판매판에는 그 폴더가 없어서 스크리너 없이 뜬다.
+// 폴더가 있는데 읽다 실패하면 조용히 넘기지 않고 그대로 던진다(내 앱이 몰래 자동매매 없이 뜨지 않게).
+// CHARTDESK_EDITION=market이면 폴더가 있어도 판매판처럼 뜬다(테스트용).
+const personalScreener = new URL("./personal/screener.mjs", import.meta.url);
+export const personal = process.env.CHARTDESK_EDITION !== "market" && existsSync(personalScreener) ? await import(personalScreener.href) : null;
+const { breakerView, checkReadKey, checkTradeKey, createScreener, demoAccount, EXPOSURES, exposureOf, LIVE_LIMITS, livePreview, PRESETS, readAccountStatus, SECTORS, STRATEGIES } = personal ?? {};
 
 const home = fileURLToPath(new URL(".", import.meta.url));
 const root = join(home, "public");
@@ -18,6 +26,7 @@ const types = {
   ".js": "text/javascript; charset=utf-8",
   ".css": "text/css; charset=utf-8",
   ".svg": "image/svg+xml",
+  ".woff2": "font/woff2",
   ".json": "application/json; charset=utf-8",
 };
 
@@ -407,7 +416,7 @@ async function openLogin(id) {
 
 // ---------- 키 파일 ----------
 // 비밀 값(AI 키, 봇 토큰, 웹후크, OKX 키·시크릿·암호)은 데스크톱 앱이 넘겨 준 protect(Electron safeStorage)로 암호화해 `enc:v1:<base64>`로 적는다.
-// protect가 없으면(테스트·안드로이드·node 직접 실행) 평문 그대로다. 설정값(enabled, liveTrading, chatId 등)은 늘 평문이다.
+// protect가 없으면 기존 키는 평문 그대로 두며 차트 웹훅 URL은 새로 저장하지 않는다. 설정값(enabled, liveTrading, chatId 등)은 늘 평문이다.
 const SEALED = "enc:v1:";
 const SECRET_NAMES = new Set(["token", "webhook", "key", "secret", "passphrase"]);
 let protect = null;
@@ -416,11 +425,12 @@ let keyAlarm = false;
 let bakAlarm = false;
 const lockedOf = new WeakMap(); // 풀지 못한 값: readKeys가 돌려준 객체 → [{ path, raw }]. 다시 쓸 때 파일에서 사라지지 않게 한다
 
-/** 비밀 문자열이 있는 자리를 [부모, 이름, 경로]로 모은다. 맨 위에서는 AI 서비스 이름만, 그 아래에서는 SECRET_NAMES만 비밀이다. */
+/** 비밀 문자열이 있는 자리를 [부모, 이름, 경로]로 모은다. 일반 url 중에서는 차트 웹훅만 보호한다. */
 function secretLeaves(node, path = [], found = []) {
   for (const [name, value] of Object.entries(node)) {
     if (typeof value === "string") {
-      if (value && (path.length ? SECRET_NAMES.has(name) : Object.hasOwn(ai, name))) found.push([node, name, [...path, name]]);
+      const chartUrl = name === "url" && path.length === 2 && path[0] === "notify" && path[1] === "webhook";
+      if (value && (chartUrl || (path.length ? SECRET_NAMES.has(name) : Object.hasOwn(ai, name)))) found.push([node, name, [...path, name]]);
     } else if (value && typeof value === "object") secretLeaves(value, [...path, name], found);
   }
   return found;
@@ -429,7 +439,11 @@ function secretLeaves(node, path = [], found = []) {
 /** 평문 비밀 값을 암호화해 바꿔 넣고, 못 바꾼 개수를 돌려준다. 다시 풀어 같은 값인지 확인한 것만 바꾼다. */
 function seal(tree) {
   let failed = 0;
-  if (!protect) return 0;
+  if (!protect) {
+    const url = tree.notify?.webhook?.url;
+    if (url && !url.startsWith(SEALED)) throw bad("웹훅 주소를 보호할 수 없습니다");
+    return 0;
+  }
   for (const [node, name] of secretLeaves(tree)) {
     const value = node[name];
     if (value.startsWith(SEALED)) continue;
@@ -438,6 +452,8 @@ function seal(tree) {
       if (typeof sealed !== "string" || protect.decrypt(sealed) !== value) throw new Error("다시 푼 값이 다릅니다");
       node[name] = SEALED + sealed;
     } catch (error) {
+      // 차트 웹훅은 암호화 실패 시 URL을 평문으로 저장하거나 오류에 담지 않는다.
+      if (name === "url") throw bad("웹훅 주소를 보호할 수 없습니다");
       failed += 1;
       console.error("키 암호화 실패:", error?.message ?? error);
     }
@@ -576,7 +592,7 @@ export async function readKeys() {
     } catch (error) {
       // OKX 키 묶음이나 텔레그램 설정처럼 한 덩어리로 쓰는 값은 반쪽만 남지 않게 덩어리째 뺀다.
       const where = path.length > 2 ? path.slice(0, -1) : path;
-      failed.set(where.join("."), { path: where, reason: String(error?.message ?? error) });
+      failed.set(where.join("."), { path: where, reason: name === "url" ? "웹훅 복호화 실패" : String(error?.message ?? error) });
     }
   }
   if (!failed.size) {
@@ -745,8 +761,8 @@ const extendedFeed = await import("./local/tv-feed.mjs").catch((error) => {
   throw error;
 });
 
-// ---------- 메시지 알림 (텔레그램, 디스코드) ----------
-// 가격·조건 알림이 울리면 화면이 /api/notify/send로 보내고, 서버가 사용자의 텔레그램 봇이나 디스코드 웹후크로 전달한다.
+// ---------- 메시지 알림 (텔레그램, 디스코드, 차트 전용 웹훅) ----------
+import { sendChartWebhook, validChartWebhook } from "./desktop/chart-webhook.mjs";
 // 봇 토큰과 웹후크 주소는 AI 키와 같은 파일(ai-keys.json의 notify)에만 두고 화면으로 돌려보내지 않는다.
 // 주소는 시험용 서버로 바꿀 수 있다.
 const TELEGRAM_BASE = process.env.CHARTDESK_TELEGRAM_BASE ?? "https://api.telegram.org";
@@ -765,6 +781,7 @@ function notifyStatus(notify) {
   return {
     telegram: { connected: Boolean(telegram.token && telegram.chatId), token: Boolean(telegram.token), hint: hint(telegram.token), chatId: telegram.chatId ?? "", chatName: telegram.chatName ?? "" },
     discord: { connected: Boolean(notify.discord?.webhook), hint: hint(notify.discord?.webhook) },
+    webhook: { connected: Boolean(notify.webhook?.url), hint: notify.webhook?.url ? "••••" : "", supported: Boolean(protect) },
   };
 }
 
@@ -862,6 +879,35 @@ export async function broadcast(notify, title, body, photos = [], lost = null) {
   return result;
 }
 
+// 일반 차트 알림과 테스트에서만 호출한다. 주문·스크리너·개인 신호와 재전송은 기존 채널만 쓴다.
+export async function broadcastChartAlert(notify, title, message) {
+  const [result, webhook] = await Promise.all([
+    broadcast(notify, title, message),
+    sendChartWebhook(notify.webhook?.url, title, message),
+  ]);
+  return { ...result, webhook };
+}
+
+// 창에서 보낸 이벤트와 서버가 직접 감지한 이벤트는 같은 발송 제한을 적용한다.
+function takeNotifySlot() {
+  const now = Date.now();
+  notifySent = notifySent.filter((time) => now - time < 60_000);
+  if (notifySent.length >= NOTIFY_PER_MINUTE) return false;
+  notifySent.push(now);
+  return true;
+}
+
+let alertMonitor, alertTimer;
+async function deliverChartEvent(message, { background, remote }) {
+  if (background) notifyLocal?.("ChartDesk 알림", message);
+  if (!remote) return;
+  const notify = notifyOf(await readKeys());
+  if (!Object.values(notifyStatus(notify)).some(channel => channel.connected)) return;
+  if (!takeNotifySlot()) throw new Error("전송 제한");
+  const result = await broadcastChartAlert(notify, "🔔 ChartDesk 알림", message);
+  if (Object.values(result).some(status => status !== "ok" && status !== "off")) throw new Error("알림 전송 실패");
+}
+
 // ---------- 못 보낸 알림 ----------
 // 다시 보내도 끝내 못 간 알림은 키 파일 옆 notify-queue.json에 { telegram: [{ at, text }], discord: […] }로 두고,
 // 1분마다(그리고 다른 알림이 간 직후) 오래된 것부터 `(지연 전송 · 원래 HH:MM)`을 붙여 다시 보낸다.
@@ -926,7 +972,7 @@ export function flushNotifyQueue(now = Date.now()) {
   }).catch((error) => console.error("지연 알림 전송:", error?.message ?? error));
 }
 
-async function handleNotify(req, res, url) {
+export async function handleNotify(req, res, url) {
   const origin = req.headers.origin;
   if (origin && origin !== `http://127.0.0.1:${port}` && origin !== `http://localhost:${port}`) {
     sendJson(res, 403, { error: "허용되지 않은 출처입니다" });
@@ -943,9 +989,18 @@ async function handleNotify(req, res, url) {
 
   // 빈 문자열은 지우기, 보내지 않은 칸은 그대로 둔다. 최신 파일을 다시 읽어 보낸 칸만 고친다.
   if (route === "POST /api/notify/config") {
-    const body = await readBody(req, 10_000);
     let status;
     try {
+      const body = await readBody(req, 10_000).catch(() => { throw bad("알림 설정 요청이 올바르지 않습니다"); });
+      if (!body || typeof body !== "object" || Array.isArray(body)) throw bad("알림 설정 요청이 올바르지 않습니다");
+      let chartUrl;
+      if (body.webhook !== undefined) {
+        if (typeof body.webhook?.url !== "string") throw bad("웹훅 주소를 확인해 주세요");
+        chartUrl = body.webhook.url.trim();
+        if (chartUrl && !protect) throw bad("웹훅 주소를 보호할 수 없습니다");
+        // DNS 조회 중에는 다른 키 설정 저장을 막지 않는다.
+        if (chartUrl && !await validChartWebhook(chartUrl)) throw bad("공인 HTTPS 웹훅 주소를 확인해 주세요");
+      }
       status = await updateKeys((keys) => {
         const notify = notifyOf(keys);
         if (body.telegram && typeof body.telegram === "object") {
@@ -973,6 +1028,10 @@ async function handleNotify(req, res, url) {
           if (webhook && !validWebhook(webhook)) throw bad("디스코드 웹후크 주소가 아닙니다 (https://discord.com/api/webhooks/…)");
           if (webhook) notify.discord = { webhook };
           else delete notify.discord, forget(keys, "notify.discord");
+        }
+        if (chartUrl !== undefined) {
+          if (chartUrl) notify.webhook = { url: chartUrl };
+          else delete notify.webhook, forget(keys, "notify.webhook");
         }
         keys.notify = notify;
         return notifyStatus(notify);
@@ -1030,15 +1089,12 @@ async function handleNotify(req, res, url) {
       sendJson(res, 400, { error: "보낼 내용이 없습니다" });
       return;
     }
-    const now = Date.now();
-    notifySent = notifySent.filter((time) => now - time < 60_000);
-    if (notifySent.length >= NOTIFY_PER_MINUTE) {
+    if (!takeNotifySlot()) {
       sendJson(res, 429, { error: "1분에 보낼 수 있는 알림 수를 넘었습니다" });
       return;
     }
-    notifySent.push(now);
     const title = test ? "ChartDesk 테스트" : typeof body.title === "string" && body.title.trim() ? body.title.trim().slice(0, 100) : "ChartDesk 알림";
-    sendJson(res, 200, await broadcast(notify, title, message));
+    sendJson(res, 200, await broadcastChartAlert(notify, title, message));
     return;
   }
 
@@ -1101,7 +1157,7 @@ async function saveScreenerState(state) {
 }
 let notifyLocal = null;
 let renderImage = null;
-const screener = createScreener({
+const screener = personal && createScreener({
   settings: async () => screenerOf(await readKeys()),
   loadState: loadScreenerState,
   saveState: saveScreenerState,
@@ -1537,6 +1593,219 @@ async function handleScreener(req, res, url) {
   sendJson(res, 404, { error: "없는 주소입니다" });
 }
 
+// ---------- 읽기 전용 거래소 계좌 (양 판 공통) ----------
+// 기존 키 파일의 평문 호환, 백업, 스크리너 설정과 분리한다. 계좌 응답은 저장하지 않는다.
+const exchangePath = "/api/exchange";
+// 경로와 모드, 권한 확인 가능 여부는 서버에서 정한다. 메타 조회에는 리더가 필요 없다.
+const exchanges = new Map([
+  ["okx", { demo: true }],
+  ["binance", { demo: true, verified: ["live"], load: () => import("./desktop/exchanges/binance.mjs") }],
+  ["bybit", { demo: true, verified: ["demo", "live"], load: () => import("./desktop/exchanges/bybit.mjs") }],
+  ["bitget", { demo: true, verified: ["demo", "live"], load: () => import("./desktop/exchanges/bitget.mjs") }],
+  ["gate", { demo: true, verified: [], load: () => import("./desktop/exchanges/gate.mjs") }],
+  ["coinbase", { demo: false, verified: ["live"], load: () => import("./desktop/exchanges/coinbase.mjs") }],
+  ["upbit", { demo: false, verified: [], load: () => import("./desktop/exchanges/upbit.mjs") }],
+  ["bithumb", { demo: false, verified: [], load: () => import("./desktop/exchanges/bithumb.mjs") }],
+]);
+const credentialFields = ["key", "secret", "passphrase"];
+function validCredentials(value) {
+  return value && Object.keys(value).length === credentialFields.length && credentialFields.every(name =>
+    typeof value[name] === "string" && value[name].trim() && !/[\x00-\x1f\x7f]/.test(value[name]));
+}
+
+function exactFields(value, fields) {
+  return value !== null && typeof value === "object" && !Array.isArray(value)
+    && Object.keys(value).length === fields.length && fields.every(name => Object.hasOwn(value, name));
+}
+
+const printableKey = value => typeof value === "string" && /^[!-~]{1,256}$/.test(value);
+const coinbasePem = value => typeof value === "string" && value.length <= 4096
+  && /^-----BEGIN (EC PRIVATE KEY|PRIVATE KEY)-----\r?\n(?:[A-Za-z0-9+/]+\r?\n)*[A-Za-z0-9+/]+={0,2}\r?\n-----END \1-----(?:\r?\n)?$/.test(value);
+
+function validExchangeKeys(id, mode, value) {
+  if (id === "okx") return validCredentials(value);
+  const futures = id === "binance" || id === "gate";
+  const fields = ["key", "secret"];
+  if (id === "bitget") fields.push("passphrase");
+  if (futures) fields.push("includeFutures");
+  return exactFields(value, fields) && printableKey(value.key)
+    && (id === "coinbase" ? coinbasePem(value.secret) : printableKey(value.secret))
+    && (id !== "bitget" || printableKey(value.passphrase))
+    && (!futures || typeof value.includeFutures === "boolean")
+    && (id !== "gate" || mode !== "demo" || value.includeFutures === true);
+}
+
+// 리더가 돌려준 정밀 문자열을 그대로 사용한다. 누락된 필드나 원문 부가 데이터가 있으면 저장하지 않는다.
+function validAccount(account, id, mode, credentials) {
+  const secrets = Object.values(credentials).filter(value => typeof value === "string");
+  const clean = value => typeof value === "string" && value.trim() && !/[\x00-\x1f\x7f]/.test(value)
+    && !secrets.some(secret => value === secret || (secret.length >= 8 && value.includes(secret)));
+  const decimal = value => clean(value) && value.length <= 128
+    && /^[+-]?\d+(?:\.\d+)?(?:[eE][+-]?\d{1,3})?$/.test(value) && Number.isFinite(Number(value));
+  const optional = value => value === "" || decimal(value);
+  const balanceFields = ["ccy", "eq", "availBal"];
+  const wallets = [];
+  if (id === "binance" || id === "gate") {
+    balanceFields.push("wallet");
+    if (id !== "gate" || mode !== "demo") wallets.push("spot");
+    if (credentials.includeFutures === true) wallets.push("futures");
+  }
+  const positionFields = ["instId", "posSide", "pos", "avgPx", "markPx", "upl", "ccy"];
+  return exactFields(account, ["exchange", "mode", "connected", "totalEq", "balances", "positions", "updatedAt", "scope", "permissionVerified"])
+    && account.exchange === id && account.mode === mode && account.connected === true
+    && Number.isSafeInteger(account.updatedAt) && account.updatedAt > 0
+    && clean(account.scope) && /[가-힣]/.test(account.scope) && optional(account.totalEq)
+    && Array.isArray(account.balances) && account.balances.every(row =>
+      exactFields(row, balanceFields) && (!wallets.length || wallets.includes(row.wallet))
+      && clean(row.ccy) && decimal(row.eq) && optional(row.availBal))
+    && Array.isArray(account.positions)
+    && (!account.positions.length || credentials.includeFutures === true || id === "bybit" || id === "bitget")
+    && account.positions.every(row =>
+      (exactFields(row, positionFields) || (exactFields(row, [...positionFields, "unit"]) && (row.unit === "" || clean(row.unit))))
+      && clean(row.instId) && ["long", "short", "net"].includes(row.posSide) && decimal(row.pos)
+      && optional(row.avgPx) && optional(row.markPx) && optional(row.upl) && (row.ccy === "" || clean(row.ccy)));
+}
+
+async function readExchange(id, mode, credentials) {
+  if (id === "okx") return readOkxAccount(mode, credentials);
+  const exchange = exchanges.get(id);
+  const { readAccount } = await exchange.load();
+  const { AccountError } = await import("./desktop/exchanges/transport.mjs");
+  let account;
+  try {
+    account = await readAccount(mode, { ...credentials });
+  } catch (error) {
+    // 예외 본문에는 키·서명이나 원격 응답이 포함될 수 있다.
+    const status = error instanceof AccountError && Number.isInteger(error.status)
+      && error.status >= 400 && error.status <= 599 ? error.status : 502;
+    throw new AccountReadError(status, status === 403 ? "읽기 전용 권한만 있는 키를 사용하세요" : "거래소 계좌를 조회하지 못했습니다");
+  }
+  if (account?.permissionVerified !== exchange.verified.includes(mode)) {
+    throw new AccountReadError(403, "계좌 키의 읽기 전용 권한 확인 결과가 올바르지 않습니다");
+  }
+  if (!validAccount(account, id, mode, credentials)) throw new AccountReadError(502, "거래소 계좌 응답을 확인할 수 없습니다");
+  if (!account.permissionVerified && !/추가 권한.*자동.*(없|불가)/.test(account.scope)) {
+    return { ...account, scope: account.scope + " · 추가 권한을 자동으로 확인할 수 없습니다." };
+  }
+  return account;
+}
+
+function createExchangeStore(keyFile, protect, id) {
+  const memory = new Map();
+  const device = protect != null || Boolean(process.versions.electron);
+  const file = mode => `${keyFile}.exchange-${id}-${mode}.enc`;
+  const isCiphertext = value => typeof value === "string" && value.length > 0
+    && Buffer.from(value, "base64").toString("base64") === value;
+  function load(mode) {
+    if (!device) return memory.get(mode);
+    try {
+      return readFileSync(file(mode), "utf8");
+    } catch (error) {
+      if (error.code !== "ENOENT") throw error;
+    }
+  }
+  function open(mode, stored) {
+    if (!device) return stored;
+    if (!isCiphertext(stored)) throw new Error();
+    const record = JSON.parse(protect.decrypt(stored));
+    if (id === "okx" ? Object.hasOwn(record, "exchange") : record.exchange !== id) throw new Error();
+    if (record.mode !== mode || !validExchangeKeys(id, mode, record.credentials)) throw new Error();
+    return record.credentials;
+  }
+  function save(mode, credentials, previous) {
+    if (!device) return memory.set(mode, credentials);
+    // 기존 OKX 형식은 그대로 두고, 신규 계좌는 거래소까지 묶어서 봉인한다.
+    const plain = JSON.stringify(id === "okx" ? { mode, credentials } : { exchange: id, mode, credentials });
+    const sealed = protect.encrypt(plain);
+    if (!isCiphertext(sealed) || protect.decrypt(sealed) !== plain) throw new Error();
+    const target = file(mode);
+    const temp = `${target}.${randomBytes(12).toString("hex")}.tmp`;
+    try {
+      writeFileSync(temp, sealed, { flag: "wx", mode: 0o600 });
+      if (load(mode) !== previous) throw new Error();
+      renameSync(temp, target);
+    } finally {
+      rmSync(temp, { force: true });
+    }
+  }
+  function remove(mode) {
+    if (device) rmSync(file(mode), { force: true });
+    else memory.delete(mode);
+  }
+  return { device, load, open, save, remove, busy: new Set() };
+}
+function createExchangeStores() {
+  return new Map(Array.from(exchanges.keys(), id => [id, createExchangeStore(keyFile, protect, id)]));
+}
+let exchangeStores = createExchangeStores();
+
+async function handleExchange(req, res, url) {
+  const fail = (status, error) => sendJson(res, status, { error });
+  const { method, headers } = req;
+  if (headers["x-chartdesk-account"] !== "1") return fail(403, "계좌 요청 헤더를 확인하세요");
+  if ((method !== "GET" || headers.origin !== undefined) && headers.origin !== `http://${headers.host}`) {
+    return fail(403, "허용되지 않은 출처입니다");
+  }
+  const [, id, mode = null] = /^\/api\/exchange\/([a-z]+)(?:\/(demo|live))?$/.exec(url.pathname) ?? [];
+  const exchange = exchanges.get(id);
+  if (req.url !== url.pathname || !exchange || (mode === "demo" && !exchange.demo)) {
+    return fail(404, "없는 계좌 주소입니다");
+  }
+  const store = exchangeStores.get(id);
+  try {
+    if (mode === null) {
+      if (method !== "GET") return fail(405, "조회만 지원합니다");
+      const status = name => ({ connected: (name === "live" || exchange.demo) && store.load(name) !== undefined });
+      return sendJson(res, 200, { storage: store.device ? "device" : "session", demo: status("demo"), live: status("live") });
+    }
+    if (!["GET", "POST", "DELETE"].includes(method)) return fail(405, "지원하지 않는 계좌 요청입니다");
+    if (method === "POST" && !/^application\/json\s*(?:;|$)/i.test(headers["content-type"] ?? "")) {
+      return fail(415, "JSON만 지원합니다");
+    }
+    if (method === "POST" && store.device && !protect) return fail(500, "기기에서 계좌 키를 보호할 수 없습니다");
+    // 같은 모드의 느린 조회·교체가 뒤의 해제나 교체 결과를 되돌리지 않게 한다.
+    if (store.busy.has(mode)) return fail(409, "이 계좌의 이전 요청이 끝난 뒤 다시 시도하세요");
+    store.busy.add(mode);
+    try {
+      const disconnected = id === "okx" ? { mode, connected: false } : { exchange: id, mode, connected: false };
+      if (method === "DELETE") {
+        store.remove(mode);
+        return sendJson(res, 200, disconnected);
+      }
+      const previous = store.load(mode);
+      // 기존 암호문을 열 수 없다면 명시적인 해제 전에는 교체하지 않는다.
+      let credentials = previous === undefined ? null : store.open(mode, previous);
+      if (method === "POST") {
+        credentials = await readBody(req, 10_000).catch(() => null);
+        if (id !== "okx") {
+          if (credentials?.readOnlyConfirmed !== true) return fail(400, "읽기 전용 키인지 확인하세요");
+          delete credentials.readOnlyConfirmed;
+        }
+        if (!validExchangeKeys(id, mode, credentials)) {
+          return fail(400, id === "okx" ? "계좌 키와 시크릿, 암호를 확인하세요" : "계좌 키와 연결 설정을 확인하세요");
+        }
+      } else if (!credentials) {
+        return sendJson(res, 200, disconnected);
+      }
+      if (store !== exchangeStores.get(id)) return fail(409, "계좌 설정이 변경되었습니다");
+      let account;
+      try {
+        account = await readExchange(id, mode, credentials);
+      } catch (error) {
+        if (error instanceof AccountReadError) return fail(error.status, error.message);
+        return fail(502, "거래소 계좌를 조회하지 못했습니다");
+      }
+      if (store !== exchangeStores.get(id)) return fail(409, "계좌 설정이 변경되었습니다");
+      if (method === "POST") store.save(mode, credentials, previous);
+      return sendJson(res, 200, account);
+    } finally {
+      store.busy.delete(mode);
+    }
+  } catch {
+    return fail(500, "기기에서 계좌 키를 안전하게 처리하지 못했습니다");
+  }
+}
+
 // ---------- 접근 확인 ----------
 // 1) 주소(Host)가 이 서버(127.0.0.1·localhost의 이 포트)가 아니면 거절한다. 다른 사이트가 자기 도메인을 127.0.0.1로
 //    돌려 이 서버를 부르는 방법(DNS 리바인딩)을 막는다.
@@ -1551,15 +1820,48 @@ function hasToken(req) {
   return (req.headers.cookie ?? "").split(";").some((part) => part.trim() === `${TOKEN_COOKIE}=${token}`);
 }
 
-const server = createServer(async (req, res) => {
+const practicePath = "/api/practice-quote";
+
+async function handlePracticeQuote(req, res) {
+  const { headers, method } = req;
+  const fail = (status, error) => sendJson(res, status, { error });
+  if (method !== "GET") return fail(405, "시세 조회만 지원합니다");
+  if (headers["x-chartdesk-practice"] !== "1") return fail(403, "연습 요청 헤더를 확인하세요");
+  if (headers.origin !== undefined && headers.origin !== `http://${headers.host}`) {
+    return fail(403, "허용되지 않은 출처입니다");
+  }
+  if (headers.authorization !== undefined || headers["transfer-encoding"] !== undefined ||
+      (headers["content-length"] !== undefined && headers["content-length"] !== "0")) {
+    return fail(400, "연습 시세 요청에는 인증 정보나 본문을 보낼 수 없습니다");
+  }
+  // 원본 경로를 검사해 쿼리, 인코딩, 상대 경로를 허용하지 않는다.
+  const match = /^\/api\/practice-quote\/([a-z]+)\/(spot|futures)$/.exec(req.url);
+  if (!match) return fail(400, "연습 시세 요청 주소를 확인하세요");
+  try {
+    const { readPracticeQuote } = await import("./desktop/practice-quote.mjs");
+    const quote = await readPracticeQuote(match[1], match[2]);
+    if (!quote) return fail(404, "지원하지 않는 거래소 또는 시장입니다");
+    return sendJson(res, 200, quote);
+  } catch (error) {
+    if (error?.name === "TimeoutError") return fail(504, "시세 조회 시간이 초과되었습니다");
+    return fail(502, "거래소 시세를 확인하지 못했습니다. 잠시 후 다시 시도하세요");
+  }
+}
+
+export async function handleRequest(req, res) {
   if (!allowedHost(req.headers.host)) {
-    res.writeHead(403, { "content-type": "text/plain; charset=utf-8" }).end("Forbidden");
-    return;
+    return sendJson(res, 403, { error: "허용되지 않은 호스트입니다" });
   }
   const requestUrl = new URL(req.url, "http://localhost");
   if (requestUrl.pathname.startsWith("/api/") && !hasToken(req)) {
     sendJson(res, 403, { error: "페이지를 새로 고친 뒤 다시 시도하세요" });
     return;
+  }
+  if (requestUrl.pathname === practicePath || requestUrl.pathname.startsWith(practicePath + "/") || req.url.startsWith(practicePath + "/")) {
+    return handlePracticeQuote(req, res);
+  }
+  if (requestUrl.pathname === exchangePath || requestUrl.pathname.startsWith(exchangePath + "/") || req.url.startsWith(exchangePath + "/")) {
+    return handleExchange(req, res, requestUrl);
   }
   if (requestUrl.pathname === "/api/tv/bars") {
     if (req.method !== "GET") {
@@ -1578,6 +1880,19 @@ const server = createServer(async (req, res) => {
     await proxy(requestUrl.searchParams.get("url") ?? "", res);
     return;
   }
+  if (requestUrl.pathname === "/api/alerts/sync") {
+    if (req.method !== "POST") return sendJson(res, 405, { error: "POST만 지원합니다" });
+    if (req.headers.origin && ![`http://127.0.0.1:${port}`, `http://localhost:${port}`].includes(req.headers.origin)) {
+      return sendJson(res, 403, { error: "허용되지 않은 출처입니다" });
+    }
+    if (!/^application\/json\b/i.test(req.headers["content-type"] ?? "")) return sendJson(res, 415, { error: "JSON만 지원합니다" });
+    try {
+      sendJson(res, 200, alertMonitor.sync(await readBody(req, 1_000_000)));
+    } catch {
+      sendJson(res, 400, { error: "알림 동기화 요청을 확인하세요" });
+    }
+    return;
+  }
   if (requestUrl.pathname.startsWith("/api/notify/")) {
     try {
       await handleNotify(req, res, requestUrl);
@@ -1588,6 +1903,7 @@ const server = createServer(async (req, res) => {
     return;
   }
   if (requestUrl.pathname.startsWith("/api/screener/")) {
+    if (!screener) return sendJson(res, 404, { error: "이 판에는 전략 스크리너가 없습니다" });
     try {
       await handleScreener(req, res, requestUrl);
     } catch (error) {
@@ -1611,32 +1927,45 @@ const server = createServer(async (req, res) => {
     res.writeHead(403).end();
     return;
   }
+  // 판매판 모드로 띄우면 개인 지표 파일도 없는 것처럼 답한다(판매판 설치 파일에는 이 폴더가 아예 없다).
+  if (!personal && file.startsWith(join(root, "personal") + sep)) {
+    res.writeHead(404).end();
+    return;
+  }
   try {
-    const body = await readFile(file);
+    let body = await readFile(file);
     const headers = {
       "content-type": types[extname(file)] ?? "application/octet-stream",
       "cache-control": "no-store",
     };
     // 화면을 받을 때 /api/용 쿠키를 심는다. 화면의 스크립트는 읽을 수 없게(HttpOnly) 하고, 이 사이트 안에서만 보낸다.
-    if (file === join(root, "index.html")) headers["set-cookie"] = `${TOKEN_COOKIE}=${token}; Path=/; HttpOnly; SameSite=Strict`;
+    if (file === join(root, "index.html")) {
+      headers["set-cookie"] = `${TOKEN_COOKIE}=${token}; Path=/; HttpOnly; SameSite=Strict`;
+      // 판매판에서는 개인 플러그인과 신호 창 진입점만 뺀다. 공통 조건 검색은 그대로 둔다.
+      if (!personal) body = body.toString("utf8")
+        .replace(/<script src="personal\/[^"]+"><\/script>/g, "")
+        .replace(/<button\b[^>]*\bid="signals-btn"[^>]*>[^<]*<\/button>/g, "");
+    }
     res.writeHead(200, headers);
     res.end(body);
   } catch {
     res.writeHead(404, { "content-type": "text/plain; charset=utf-8" }).end("Not found");
   }
-});
+}
+const server = createServer(handleRequest);
 
-/** 서버를 띄운다. 127.0.0.1에서만 듣는다. */
 /** 키 파일 위치와 암호화 도구 등을 정한다. protect: { encrypt(글) → base64, decrypt(base64) → 글 }가 있으면 비밀 값을 암호화해 저장한다. */
 export function configure(options = {}) {
   keyFile = options.keyFile ?? keyFile;
   protect = options.protect ?? null;
+  exchangeStores = createExchangeStores();
   notifyLocal = options.notifyLocal ?? null;
   renderImage = options.renderImage ?? null;
   retryWaits = options.retryWaits ?? [10_000, 60_000];
   sealBroken = keyAlarm = bakAlarm = false;
 }
 
+/** 서버를 띄운다. 127.0.0.1에서만 듣는다. */
 export function startServer(options = {}) {
   port = options.port ?? 5173;
   configure(options);
@@ -1645,10 +1974,18 @@ export function startServer(options = {}) {
     server.once("error", fail);
     server.listen(port, "127.0.0.1", () => {
       server.off("error", fail);
+      // 서버만 남았을 때 처음 조회하는 시점까지 지표 모듈 로딩을 미룬다.
+      let evaluate = options.evaluateAlerts;
+      alertMonitor = createAlertMonitor({
+        evaluate: (...args) => (evaluate ??= createAlertEvaluator({ personal: Boolean(personal) }))(...args),
+        deliver: deliverChartEvent,
+      });
+      alertTimer = setInterval(() => alertMonitor.tick().catch(() => console.error("차트 알림 확인 실패")), 15000);
+      alertTimer.unref();
       // 켜 둔 동안 5분마다 새로 끝난 미국장이 있는지 보고 신호를 보낸다(설정에서 켰을 때만).
-      if (options.screener !== false) screener.start();
+      if (screener && options.screener !== false) screener.start();
       // 텔레그램 명령은 한 곳에서만 받아야 한다(두 곳이 받으면 명령을 서로 가로챈다). 데스크톱 앱이 켤 때만.
-      if (options.telegramCommands) pollTelegram();
+      if (screener && options.telegramCommands) pollTelegram(); // 텔레그램 명령은 전부 스크리너 명령이다
       // 생존 신호도 늘 켜 두는 데스크톱 앱에서만 보낸다(개발용 실행이 대신 보내면 앱이 꺼진 것을 가린다).
       if (options.healthcheck) pingHealth(), setInterval(pingHealth, 5 * 60_000).unref();
       done({ port, url: `http://127.0.0.1:${port}/` });
@@ -1657,11 +1994,16 @@ export function startServer(options = {}) {
 }
 
 /** 서버를 닫는다(테스트용). */
-export const stopServer = () => new Promise((done) => (server.close(done), server.closeAllConnections()));
+export const stopServer = () => {
+  exchangeStores = createExchangeStores();
+  clearInterval(alertTimer);
+  alertMonitor?.stop();
+  return new Promise((done) => (server.close(done), server.closeAllConnections()));
+};
 
 /** 앱을 끌 때 스크리닝이 켜져 있었으면 종료를 알린다. */
 export async function announceScreenerStop(why) {
-  if (screenerOf(await readKeys()).enabled) await screener.announce(false, why);
+  if (screener && screenerOf(await readKeys()).enabled) await screener.announce(false, why);
 }
 
 // node server.mjs로 직접 실행했을 때.

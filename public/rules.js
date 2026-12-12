@@ -6,8 +6,8 @@
 //   { kind: 'value', value: 30 }                                          고정 값
 // 조건(cond)
 //   { kind: 'compare', left, op, right }   op: crossUp(상향 돌파), crossDown(하향 돌파), gt(보다 큼), lt(보다 작음)
-//   { kind: 'gosu', signal: 'any' }        GOSU 지표의 타점 신호 (any, dip 눌림 롱, roll 꺾임 숏, trend 추세 롱)
 //   { kind: 'signal', type: 'utbot', params: {}, signal: 'up' }   커스텀 지표의 확인된 신호
+//   { kind: 'ict', event: 'bosUp', params: {} }   봉 마감 시점의 ICT 조건
 // 조건은 봉이 마감된 값으로 판단한다. i번째 봉의 조건은 i번째 봉까지의 값만 쓴다.
 window.ChartDeskRules = (() => {
 	'use strict';
@@ -15,8 +15,22 @@ window.ChartDeskRules = (() => {
 	const IND = window.ChartDeskIndicators;
 	const OPS = [['crossUp', '상향 돌파'], ['crossDown', '하향 돌파'], ['gt', '보다 큼'], ['lt', '보다 작음']];
 	const PRICE_FIELDS = [['close', '종가'], ['open', '시가'], ['high', '고가'], ['low', '저가'], ['volume', '거래량']];
-	const GOSU_SIGNALS = [['any', '아무 타점'], ['dip', '▲눌림 (롱)'], ['roll', '▼꺾임 (숏)'], ['trend', '▲추세 (롱)']];
+	const condKinds = new Map();
+	const quickPresets = new Map();
+	const registerCondKind = kind => condKinds.set(kind.id, kind);
+	const registerQuickPreset = (id, label, conds) => quickPresets.set(id, [id, label, conds]);
 	const FIELD_KEYS = { close: 'c', open: 'o', high: 'h', low: 'l', volume: 'v' };
+	const ICT_ZONES = ['bullOB', 'bearOB', 'bullFVG', 'bearFVG'];
+	const ICT_LEVELS = new Set(['high', 'low', 'eq', 'liqHigh', 'liqLow',
+		...ICT_ZONES.flatMap(zone => [`${ zone }.top`, `${ zone }.bottom`, `${ zone }.mid`])]);
+	const ICT_EVENTS = new Map([
+		['bullOB', '상승 오더블록 접촉'], ['bearOB', '하락 오더블록 접촉'],
+		['bullFVG', '상승 FVG 접촉'], ['bearFVG', '하락 FVG 접촉'],
+		['liqHigh', '고점 유동성 접촉'], ['liqLow', '저점 유동성 접촉'],
+		['bosUp', '상승 BOS'], ['bosDown', '하락 BOS'], ['chochUp', '상승 CHoCH'], ['chochDown', '하락 CHoCH'],
+		['sweepUp', '저점 스윕 후 상승'], ['sweepDown', '고점 스윕 후 하락'],
+		['premium', '프리미엄'], ['discount', '디스카운트'],
+	]);
 
 	/** 조건에 쓸 수 있는 선. 미래 값을 끌어오는 선(일목 후행 스팬처럼 왼쪽으로 민 선)은 뺀다. */
 	function usablePlots(def) {
@@ -44,7 +58,22 @@ window.ChartDeskRules = (() => {
 
 	// ---------- 확인과 정리 ----------
 
-	const isBulldanAlert = cond => cond?.kind === 'signal' && cond.type === 'bulldan' && cond.signal === 'planAny';
+	const ictParams = params => cleanParams(IND.byId.get('ict'), params);
+
+	function cleanIctLevels(levels) {
+		if (!levels || typeof levels !== 'object' || Array.isArray(levels)) return null;
+		const { entry = 'open', stop = 'percent', target = 'percent' } = levels;
+		if (entry !== 'open' && !ICT_LEVELS.has(entry)) return null;
+		if (stop !== 'percent' && !ICT_LEVELS.has(stop)) return null;
+		if (target !== 'percent' && !ICT_LEVELS.has(target)) return null;
+		return { entry, stop, target, params: ictParams(levels.params) };
+	}
+
+	function planAlertFor(cond) {
+		if (cond?.kind !== 'signal') return null;
+		const plan = IND.byId.get(cond.type)?.planAlert;
+		return plan && plan.signal === cond.signal ? plan : null;
+	}
 
 	/** 피연산자를 정리한다. 쓸 수 없으면 null. */
 	function cleanOperand(operand) {
@@ -64,19 +93,26 @@ window.ChartDeskRules = (() => {
 	/** 조건을 정리한다. 쓸 수 없으면 null. */
 	function cleanCond(cond) {
 		if (!cond || typeof cond !== 'object') return null;
-		if (cond.kind === 'gosu') return { kind: 'gosu', signal: GOSU_SIGNALS.some(([id]) => id === cond.signal) ? cond.signal : 'any' };
+		if (cond.kind === 'ict') {
+			if (!ICT_EVENTS.has(cond.event)) return null;
+			return { kind: 'ict', event: cond.event, params: ictParams(cond.params) };
+		}
+		const kind = condKinds.get(cond.kind);
+		if (kind) return kind.normalize(cond);
 		if (cond.kind === 'signal') {
 			const def = IND.byId.get(cond.type);
 			if (!def?.signals?.some(([id]) => id === cond.signal)) return null;
 			const result = { kind: 'signal', type: def.id, params: cleanParams(def, cond.params), signal: cond.signal };
-			if (isBulldanAlert(result)) {
-				const mask = Number(cond.planAlertKinds ?? IND.bulldanAlertMask);
-				if (!Number.isInteger(mask) || mask < 1 || mask > IND.bulldanAlertMask) return null;
+			const plan = planAlertFor(result);
+			if (plan) {
+				const mask = Number(cond.planAlertKinds ?? plan.mask);
+				if (!Number.isInteger(mask) || mask < 1 || (mask & plan.mask) !== mask) return null;
 				result.planAlertKinds = mask;
-				result.params.plan = 1;
+				Object.assign(result.params, plan.params);
 			}
 			return result;
 		}
+		if (cond.kind !== undefined && cond.kind !== 'compare') return null;
 		const left = cleanOperand(cond.left);
 		const right = cleanOperand(cond.right);
 		if (!left || !right || !OPS.some(([id]) => id === cond.op)) return null;
@@ -96,12 +132,15 @@ window.ChartDeskRules = (() => {
 	}
 
 	function describe(cond, interval) {
-		if (isBulldanAlert(cond)) {
-			const mask = cond.planAlertKinds ?? IND.bulldanAlertMask;
-			const labels = IND.bulldanAlertKinds.filter(([bit]) => mask & bit).map(([, , short]) => short).join('·');
+		if (cond.kind === 'ict') return `ICT ${ ICT_EVENTS.get(cond.event) }`;
+		const plan = planAlertFor(cond);
+		if (plan) {
+			const mask = cond.planAlertKinds ?? plan.mask;
+			const labels = plan.kinds.filter(([bit]) => mask & bit).map(([, , short]) => short).join('·');
 			return ['추천 타점', interval, labels].filter(Boolean).join(' · ');
 		}
-		if (cond.kind === 'gosu') return `GOSU ${ GOSU_SIGNALS.find(([id]) => id === cond.signal)[1] } 신호`;
+		const kind = condKinds.get(cond.kind);
+		if (kind) return kind.describe(cond, interval);
 		if (cond.kind === 'signal') {
 			const def = IND.byId.get(cond.type);
 			return `${ def.short } ${ def.signals.find(([id]) => id === cond.signal)[1] }`;
@@ -114,6 +153,44 @@ window.ChartDeskRules = (() => {
 
 	// ---------- 계산 ----------
 
+	function validZone(zone) {
+		return Number.isFinite(zone?.top) && Number.isFinite(zone.bottom) && zone.bottom <= zone.top;
+	}
+
+	function ictLevel(row, key) {
+		if (!row || !ICT_LEVELS.has(key)) return null;
+		const [name, part] = key.split('.');
+		const value = row[name];
+		if (!part) return Number.isFinite(value) ? value : null;
+		if (!validZone(value)) return null;
+		return part === 'mid' ? value.top / 2 + value.bottom / 2 : value[part];
+	}
+
+	function ictHit(row, previous, event, bar) {
+		if (!row) return false;
+		// 현재 봉에서 소멸·교체된 선과 구역도 관통을 잡고, 새로 확정된 것은 다음 봉부터 접촉을 본다.
+		if (ICT_ZONES.includes(event)) {
+			const zone = previous?.[event];
+			return validZone(zone) && bar.low <= zone.top && bar.high >= zone.bottom;
+		}
+		switch (event) {
+			case 'liqHigh':
+			case 'liqLow': {
+				const level = previous?.[event];
+				return Number.isFinite(level) && bar.low <= level && bar.high >= level;
+			}
+			case 'bosUp': return row.bos === 1;
+			case 'bosDown': return row.bos === -1;
+			case 'chochUp': return row.choch === 1;
+			case 'chochDown': return row.choch === -1;
+			case 'sweepUp': return row.sweep === 1;
+			case 'sweepDown': return row.sweep === -1;
+			case 'premium': return Number.isFinite(row.eq) && bar.close > row.eq;
+			case 'discount': return Number.isFinite(row.eq) && bar.close < row.eq;
+			default: return false;
+		}
+	}
+
 	/**
 	 * 봉 묶음 하나에 대한 계산기. 같은 지표·입력값은 한 번만 계산한다.
 	 * context: 지표 계산에 넘기는 값 { tzOffset, symbol, interval, info }
@@ -123,6 +200,26 @@ window.ChartDeskRules = (() => {
 		const outputs = new Map();
 		const signals = new Map();
 		const n = bars.length;
+		const timelines = new Map();
+		const closedBefore = context?.planClosedBefore ?? context?.closedBefore;
+		// 차트용 calc는 마지막 레인지를 과거 봉에도 그린다. 비교·이벤트·주문 좌표는 봉별 확정값만 공유한다.
+		const ictTimeline = params => {
+			const normalized = ictParams(params);
+			const key = JSON.stringify(normalized);
+			if (!timelines.has(key)) {
+				let rows = [];
+				try {
+					const result = IND.ictTimeline(bars, normalized);
+					if (Array.isArray(result) && result.length === n) rows = result;
+				}
+				catch {
+					// 계산 실패 시 차트용 값으로 대체하면 미래를 참조하게 된다.
+				}
+				if (Number.isFinite(closedBefore)) rows = rows.map((row, i) => bars[i].time < closedBefore ? row : null);
+				timelines.set(key, rows);
+			}
+			return timelines.get(key);
+		};
 
 		const output = (type, params) => {
 			const key = `${ type }|${ JSON.stringify(params) }`;
@@ -144,6 +241,10 @@ window.ChartDeskRules = (() => {
 		const values = (operand) => {
 			if (operand.kind === 'value') return new Array(n).fill(operand.value);
 			if (operand.kind === 'price') return source[FIELD_KEYS[operand.field]];
+			if (operand.type === 'ict') {
+				const rows = ictTimeline(operand.params);
+				return Array.from({ length: n }, (_, i) => ictLevel(rows[i], operand.plot));
+			}
 			const def = IND.byId.get(operand.type);
 			const out = output(operand.type, operand.params);
 			const raw = out?.[operand.plot];
@@ -160,6 +261,11 @@ window.ChartDeskRules = (() => {
 		/** 조건이 봉마다 맞는지. */
 		const truth = (cond) => {
 			const hits = new Array(n).fill(false);
+			if (cond.kind === 'ict') {
+				const rows = ictTimeline(cond.params);
+				for (let i = 0; i < n; i++) hits[i] = ictHit(rows[i], rows[i - 1], cond.event, bars[i]);
+				return hits;
+			}
 			if (cond.kind === 'signal') {
 				const key = `${ cond.type }|${ JSON.stringify(cond.params) }|${ cond.signal }|${ cond.planAlertKinds ?? '' }`;
 				if (!signals.has(key)) {
@@ -178,13 +284,8 @@ window.ChartDeskRules = (() => {
 				}
 				return signals.get(key);
 			}
-			if (cond.kind === 'gosu') {
-				const out = output('wonyo', defaultParams(IND.byId.get('wonyo')));
-				for (const signal of out?.$signals ?? []) {
-					if (cond.signal === 'any' || cond.signal === signal.kind) hits[signal.index] = true;
-				}
-				return hits;
-			}
+			const kind = condKinds.get(cond.kind);
+			if (kind) return kind.evaluate(cond, { output, hits });
 			const left = values(cond.left);
 			const right = values(cond.right);
 			for (let i = 0; i < n; i++) {
@@ -214,56 +315,147 @@ window.ChartDeskRules = (() => {
 			const describe = IND.byId.get(cond.type)?.signalDetail;
 			return describe?.(output(cond.type, cond.params), cond.signal, i, cond, context);
 		};
-		return { values, truth, combine, detail };
+		return { values, truth, combine, detail, ictTimeline };
+	}
+
+	// ---------- 마감 신호와 모의 체결 ----------
+
+	const validPrice = value => Number.isFinite(value) && value > 0;
+	function direction({ side = 'long' }) {
+		return side === 'short' ? -1 : side === 'long' ? 1 : 0;
+	}
+
+	// null은 시가·퍼센트 전용이다. 지정한 좌표가 비었거나 방향이 틀리면 진입을 막는다.
+	function validLevel(price, key, fallback) {
+		return price === null ? key === undefined || key === fallback : validPrice(price);
+	}
+
+	function validPlan({ entryPrice, stopPrice, targetPrice }, strategy, levels) {
+		const dir = direction(strategy);
+		if (!dir || (strategy.ictLevels != null && !levels)) return false;
+		if (!validLevel(entryPrice, levels?.entry, 'open') || !validLevel(stopPrice, levels?.stop, 'percent')
+			|| !validLevel(targetPrice, levels?.target, 'percent')) return false;
+		if (stopPrice !== null && targetPrice !== null && dir * (targetPrice - stopPrice) <= 0) return false;
+		return entryPrice === null || ((stopPrice === null || dir * (entryPrice - stopPrice) > 0)
+			&& (targetPrice === null || dir * (targetPrice - entryPrice) > 0));
+	}
+
+	// 한 묶음에서 조건과 ICT 타임라인을 한 번 계산하고 필요한 봉의 계획만 꺼낸다.
+	function preparePlans(bars, strategy, context) {
+		const run = evaluator(bars, context);
+		const entry = run.combine(strategy.entry, 'all');
+		const exit = run.combine(strategy.exit ?? [], 'any');
+		const levels = cleanIctLevels(strategy.ictLevels);
+		const rows = levels && (levels.entry !== 'open' || levels.stop !== 'percent' || levels.target !== 'percent')
+			? run.ictTimeline(levels.params) : null;
+		const at = i => {
+			const row = rows?.[i];
+			const plan = {
+				time: bars[i].time, entry: !!entry[i], exit: !!exit[i],
+				entryPrice: ictLevel(row, levels?.entry),
+				stopPrice: ictLevel(row, levels?.stop),
+				targetPrice: ictLevel(row, levels?.target),
+			};
+			if (!validPlan(plan, strategy, levels)) plan.entry = false;
+			return plan;
+		};
+		return { entry, exit, at };
+	}
+
+	/** 시간순으로 마감된 마지막 봉의 신호. 다음 시가를 미리 참조하지 않는다. */
+	function planAtClose(bars, strategy, context = {}) {
+		if (!bars.length) return null;
+		return preparePlans(bars, strategy, context).at(bars.length - 1);
+	}
+
+	/** 호출자는 신호 직후 한 봉만 전달하고, 미체결 계획도 그 봉에서 폐기한다. */
+	function resolveEntry(plan, bar, strategy) {
+		if (plan?.entry !== true) return null;
+		const levels = cleanIctLevels(strategy.ictLevels);
+		if (!validPlan(plan, strategy, levels)) return null;
+		return fillEntry(plan, bar, strategy);
+	}
+
+	function fillEntry(plan, bar, strategy) {
+		if (!plan.entry || !Number.isFinite(plan.time) || !Number.isFinite(bar.time)
+			|| bar.time <= plan.time || !validPrice(bar.open)) return null;
+		const dir = direction(strategy);
+		const planned = plan.entryPrice ?? bar.open;
+		let price = bar.open;
+		if (plan.entryPrice !== null) {
+			if (!(dir > 0 ? bar.low <= planned : bar.high >= planned)) return null;
+			price = dir > 0 ? Math.min(bar.open, planned) : Math.max(bar.open, planned);
+		}
+		// 갭으로 개선된 체결가가 손절을 넘으면 무효. 익절은 원래 지정가 너머여야 한다.
+		if (plan.stopPrice !== null && dir * (price - plan.stopPrice) <= 0) return null;
+		if (plan.targetPrice !== null && dir * (plan.targetPrice - planned) <= 0) return null;
+		const stop = plan.stopPrice ?? (strategy.stopLoss > 0 ? price * (1 - dir * strategy.stopLoss / 100) : null);
+		const target = plan.targetPrice ?? (strategy.takeProfit > 0 ? price * (1 + dir * strategy.takeProfit / 100) : null);
+		return { time: bar.time, price, stop, target };
+	}
+
+	function resolveProtection(position, bar, strategy) {
+		const dir = direction(strategy);
+		if (!position || !dir || bar.time < position.time || !validPrice(bar.open)) return null;
+		const { stop, target } = position;
+		if (stop !== null && (dir > 0 ? bar.low <= stop : bar.high >= stop)) {
+			return { price: dir > 0 ? Math.min(bar.open, stop) : Math.max(bar.open, stop), reason: '손절' };
+		}
+		// 장중 지정가 체결 전의 고가·저가는 순서를 알 수 없으므로 종가로 확인된 익절만 인정한다.
+		const intrabar = position.time === bar.time && position.price !== bar.open;
+		const best = intrabar ? bar.close : dir > 0 ? bar.high : bar.low;
+		if (target !== null && dir * (best - target) >= 0) {
+			return { price: intrabar ? target : dir > 0 ? Math.max(bar.open, target) : Math.min(bar.open, target), reason: '익절' };
+		}
+		return null;
 	}
 
 	// ---------- 백테스트 ----------
 
 	/**
 	 * strategy: { side: 'long'|'short', entry: [cond], exit: [cond], stopLoss: %, takeProfit: %, fee: % (한 번 거래할 때) }
-	 * 진입 조건이 모두 맞은 봉이 마감되면 다음 봉 시가에 들어가고, 청산 조건 중 하나가 맞으면 다음 봉 시가에 나온다.
+	 * 진입 조건이 모두 맞은 봉이 마감되면 다음 한 봉에서 시가 또는 ICT 지정가로 진입한다.
+	 * 청산 조건 중 하나가 맞으면 다음 봉 시가에 나온다. ICT 좌표는 진입 신호 봉에서 고정한다.
 	 * 손절·익절은 봉 안에서 그 가격에 닿으면 그 가격에 나온다(한 봉에서 둘 다 닿으면 손절로 본다).
 	 * 수익은 매번 자산 전체로 들어간다고 보고 복리로 쌓는다.
 	 */
 	function backtest(bars, strategy, context = {}) {
 		const n = bars.length;
-		const run = evaluator(bars, context);
-		const entry = run.combine(strategy.entry, 'all');
-		const exit = strategy.exit.length ? run.combine(strategy.exit, 'any') : new Array(n).fill(false);
-		const dir = strategy.side === 'short' ? -1 : 1;
+		const plans = preparePlans(bars, strategy, context);
+		const dir = direction(strategy);
 		const fee = (strategy.fee ?? 0) / 100;
 		const trades = [];
 		const equity = new Array(n).fill(1);
 		let cash = 1;
 		let position = null;
+		let entryIndex;
+		const entryInfo = () => ({ index: entryIndex, time: position.time, price: position.price });
 
 		const close = (i, price, reason) => {
 			const change = dir * (price - position.price) / position.price;
 			const ret = (1 + change) * (1 - fee) * (1 - fee) - 1;
 			cash *= 1 + ret;
-			trades.push({ ...position, exitIndex: i, exitTime: bars[i].time, exitPrice: price, reason, ret });
+			trades.push({ ...entryInfo(), exitIndex: i, exitTime: bars[i].time, exitPrice: price, reason, ret });
 			position = null;
 		};
 
 		for (let i = 0; i < n; i++) {
 			const bar = bars[i];
-			// 앞 봉에서 나온 신호를 이 봉의 시가에 실행한다.
+			// 직전 봉 신호만 실행한다. 미체결 지정가는 이월하지 않는다.
 			if (i > 0) {
-				if (position && exit[i - 1] && position.index < i) close(i, bar.open, '청산 조건');
-				if (!position && entry[i - 1]) position = { index: i, time: bar.time, price: bar.open };
+				if (position && plans.exit[i - 1]) close(i, bar.open, '청산 조건');
+				if (!position && plans.entry[i - 1]) {
+					position = fillEntry(plans.at(i - 1), bar, strategy);
+					if (position) entryIndex = i;
+				}
 			}
 			if (position) {
-				const stop = strategy.stopLoss > 0 ? position.price * (1 - dir * strategy.stopLoss / 100) : null;
-				const target = strategy.takeProfit > 0 ? position.price * (1 + dir * strategy.takeProfit / 100) : null;
-				const hitStop = stop !== null && (dir > 0 ? bar.low <= stop : bar.high >= stop);
-				const hitTarget = target !== null && (dir > 0 ? bar.high >= target : bar.low <= target);
-				// 시가부터 이미 넘어 있으면 시가에 나온다.
-				if (hitStop) close(i, dir > 0 ? Math.min(bar.open, stop) : Math.max(bar.open, stop), '손절');
-				else if (hitTarget) close(i, dir > 0 ? Math.max(bar.open, target) : Math.min(bar.open, target), '익절');
+				const hit = resolveProtection(position, bar, strategy);
+				if (hit) close(i, hit.price, hit.reason);
 			}
 			equity[i] = position ? cash * (1 + dir * (bar.close - position.price) / position.price) * (1 - fee) : cash;
 		}
-		const open = position ? { ...position, mark: bars[n - 1].close, ret: dir * (bars[n - 1].close - position.price) / position.price } : null;
+		const open = position ? { ...entryInfo(), mark: bars[n - 1].close, ret: dir * (bars[n - 1].close - position.price) / position.price } : null;
 
 		let peak = 1;
 		let drawdown = 0;
@@ -297,11 +489,14 @@ window.ChartDeskRules = (() => {
 		if (!strategy || typeof strategy !== 'object') return null;
 		const entry = (Array.isArray(strategy.entry) ? strategy.entry : []).map(cleanCond).filter(Boolean);
 		if (entry.length === 0) return null;
+		const ictLevels = cleanIctLevels(strategy.ictLevels);
+		if (strategy.ictLevels != null && !ictLevels) return null;
 		const percent = value => (Number.isFinite(Number(value)) && Number(value) > 0 ? Number(value) : 0);
 		return {
 			name: typeof strategy.name === 'string' ? strategy.name.slice(0, 80) : '',
 			side: strategy.side === 'short' ? 'short' : 'long',
 			entry,
+			...(ictLevels ? { ictLevels } : {}),
 			exit: (Array.isArray(strategy.exit) ? strategy.exit : []).map(cleanCond).filter(Boolean),
 			stopLoss: percent(strategy.stopLoss),
 			takeProfit: percent(strategy.takeProfit),
@@ -320,8 +515,8 @@ window.ChartDeskRules = (() => {
 	}
 
 	return {
-		OPS, PRICE_FIELDS, GOSU_SIGNALS,
-		usable, usableDefs, usablePlots, signalDefs, defaultParams, cleanParams, cleanOperand, cleanCond, cleanStrategy, isBulldanAlert,
-		operandText, describe, evaluator, backtest, catalogText,
+		OPS, PRICE_FIELDS, condKinds, registerCondKind, quickPresets, registerQuickPreset,
+		usable, usableDefs, usablePlots, signalDefs, defaultParams, cleanParams, cleanOperand, cleanCond, cleanStrategy, planAlertFor,
+		operandText, describe, evaluator, planAtClose, resolveEntry, resolveProtection, backtest, catalogText,
 	};
 })();

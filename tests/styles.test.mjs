@@ -1,8 +1,8 @@
 // 자동매매 스타일: 안정형(VIX 확대 + 하락장 숏), 공격형(+ 불타기 사다리). 실제 OKX·야후·바이낸스로 나가지 않는다.
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { BAR, evaluateCoins, ladderChartSvg, migrateAdds, openFromEntry, watchCoins } from '../screener-coins.mjs';
-import { breakerLimit, coinOrders, createScreener, dayOf, desk, exposureOf, hedgeChartSvg, hedgeWant, HEDGE, PRESETS, presetOf, vixBefore } from '../screener.mjs';
+import { BAR, evaluateCoins, ladderChartSvg, migrateAdds, openFromEntry, watchCoins } from '../personal/screener-coins.mjs';
+import { breakerLimit, coinOrders, createScreener, dayOf, desk, exposureOf, hedgeChartSvg, hedgeWant, HEDGE, PRESETS, presetOf, vixBefore } from '../personal/screener.mjs';
 
 const DAY = 86400;
 const LADDER = PRESETS.attack.coin.ladder;

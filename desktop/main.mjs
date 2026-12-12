@@ -1,5 +1,5 @@
 // 데스크톱 앱. server.mjs를 이 프로세스 안에서 띄우고 그 주소를 창에 연다.
-// 새 버전은 GitHub Releases(Sunya0804/chartdesk-public)에서 받는다.
+// 개인판의 새 버전은 GitHub Releases(Sunya0804/chartdesk-public)에서 받는다.
 import { app, BrowserWindow, dialog, ipcMain, Menu, Notification, powerSaveBlocker, safeStorage, session, shell, Tray } from "electron";
 import electronUpdater from "electron-updater";
 import { appendFile, readFile } from "node:fs/promises";
@@ -7,7 +7,10 @@ import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { svgToPng } from "./svg-to-png.mjs";
 
-const { autoUpdater } = electronUpdater;
+// market.config.cjs의 extraMetadata.productName은 설치본의 앱 이름과 설정 폴더를 구분한다.
+const market = app.getName() === "ChartDesk Market";
+const appId = market ? "com.sunya0804.chartdesk.market" : "com.sunya0804.chartdesk";
+const autoUpdater = app.isPackaged && !market ? electronUpdater.autoUpdater : null;
 const here = fileURLToPath(new URL(".", import.meta.url));
 // 화면 설정(localStorage)은 주소의 포트마다 따로 저장되므로 포트를 고정한다.
 // 브라우저용 `node server.mjs`(5173)와 겹치지 않는 번호를 쓴다.
@@ -16,7 +19,8 @@ const CHECK_EVERY_MS = 6 * 60 * 60 * 1000;
 
 let window = null;
 let origin = "";
-let updateStatus = "";
+let updateStatus = market ? "ChartDesk Market (앱 내 업데이트 미지원)"
+  : app.isPackaged ? "" : "개발 실행이라 업데이트를 확인하지 않습니다";
 // 켜진 알림이 있을 때 창을 닫으면 트레이로 숨겨 알림 확인을 이어 간다. 트레이 메뉴의 "종료"로만 완전히 끈다.
 let tray = null;
 let quitting = false;
@@ -101,6 +105,7 @@ async function hasActiveAlerts() {
 
 /** 주식선물 스크리너가 켜져 있는지(키 파일). 스크리너는 이 프로세스의 서버에서 돌아 앱을 끄면 멈춘다. */
 async function screenerEnabled() {
+  if (market) return false;
   try {
     return Boolean(JSON.parse(await readFile(join(app.getPath("userData"), "ai-keys.json"), "utf8")).screener?.enabled);
   } catch {
@@ -114,8 +119,10 @@ async function screenerEnabled() {
  */
 let sleepBlocker = null;
 async function syncLoginItem() {
+  // 판매판에는 스크리너가 없으므로 기존 로그인 항목을 만들거나 지우지 않는다.
+  if (market) return;
   const on = await screenerEnabled();
-  if (app.isPackaged) app.setLoginItemSettings({ openAtLogin: on, args: ["--hidden"] });
+  if (app.isPackaged) app.setLoginItemSettings({ name: appId, openAtLogin: on, args: ["--hidden"] });
   if (on && sleepBlocker === null) sleepBlocker = powerSaveBlocker.start("prevent-app-suspension");
   else if (!on && sleepBlocker !== null) {
     powerSaveBlocker.stop(sleepBlocker);
@@ -166,7 +173,7 @@ function showTray() {
 }
 
 async function checkForUpdates() {
-  if (!app.isPackaged) return "개발 실행이라 업데이트를 확인하지 않습니다";
+  if (!autoUpdater) return updateStatus;
   try {
     await autoUpdater.checkForUpdates();
   } catch {
@@ -233,7 +240,7 @@ function watchUpdates() {
 if (!app.requestSingleInstanceLock()) {
   app.quit();
 } else {
-  app.setAppUserModelId("com.sunya0804.chartdesk");
+  app.setAppUserModelId(appId);
   Menu.setApplicationMenu(null);
   app.on("second-instance", showWindow);
   app.on("before-quit", (event) => {
@@ -280,7 +287,6 @@ if (!app.requestSingleInstanceLock()) {
     openWindow();
     if (startHidden) showTray();
     syncLoginItem();
-    if (app.isPackaged) watchUpdates();
-    else updateStatus = "개발 실행이라 업데이트를 확인하지 않습니다";
+    if (autoUpdater) watchUpdates();
   });
 }

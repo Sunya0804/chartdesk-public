@@ -8,7 +8,9 @@ const { Node, el, all } = require('./dom-helper.cjs');
 const read = name => fs.readFileSync(path.join(__dirname, '../public', name), 'utf8');
 const ctx = vm.createContext({ window: {} });
 vm.runInContext(read('indicators.js'), ctx);
+vm.runInContext(read('personal/indicators.js'), ctx);
 vm.runInContext(read('rules.js'), ctx);
+vm.runInContext(read('personal/rules.js'), ctx);
 const IND = ctx.window.ChartDeskIndicators, RULES = ctx.window.ChartDeskRules;
 const plain = value => JSON.parse(JSON.stringify(value));
 const bar = (close, i, extra = {}) => ({ time: 1600000000 + i * 3600, open: close - 0.05, close, high: close + 0.1, low: close - 0.1, volume: 100, ...extra });
@@ -154,10 +156,12 @@ test('몸통 박스 격자는 꼬리를 제외하고 같은 높이로 확장한�
 });
 
 function ui() {
-	const source = read('app.js'), c = vm.createContext({ IND, window: {}, el, state: { indicators: [], paneSizes: {} }, panes: [], uid: (() => { let id = 0; return () => `id${ ++id }`; })(), INTERVAL_SECONDS: { '1h': 3600, '4h': 14400 }, save() {}, PALETTE: ['red'] });
+	const source = read('app.js'), c = vm.createContext({ IND, window: {}, el, state: { tabs: [{ panes: [{ indicators: [] }] }], paneSizes: {} }, panes: [], uid: (() => { let id = 0; return () => `id${ ++id }`; })(), INTERVAL_SECONDS: { '1h': 3600, '4h': 14400 }, save() {}, PALETTE: ['red'] });
 	vm.runInContext(source.slice(source.indexOf('\tconst normalizeId'), source.indexOf('\tconst state = loadState()')), c);
 	vm.runInContext(source.slice(source.indexOf('\tfunction indicatorsChanged'), source.indexOf('\tfunction openIndicatorSettings')), c);
 	vm.runInContext(`globalThis.Pane = class {
+		cfg = state.tabs[0].panes[0];
+		buildIndicators() {}
 		${ source.slice(source.indexOf('\t\taddIndicator(type)'), source.indexOf('\t\tpriceFormat(')) }
 		${ source.slice(source.indexOf('\t\trestyleIndicators() {'), source.indexOf('\t\tbuildLegendRow(')) }
 		${ source.slice(source.indexOf('\t\tpointAt('), source.indexOf('\t\tcomputeIndicators() {')) }
@@ -174,10 +178,12 @@ function settingsUi(stored = new Map()) {
 	vm.runInContext(source.slice(source.indexOf('\tlet saveTimer'), source.indexOf('\t// 앱을 숨길 때')), c);
 	vm.runInContext(source.slice(source.indexOf('\tconst field ='), source.indexOf('\tconst DASH_OPTIONS')), c);
 	vm.runInContext(source.slice(source.indexOf('\tfunction openIndicatorSettings'), source.indexOf('\t// ---------- 작도 ----------')), c);
-	c.state = stored.size ? c.loadState() : { ...c.defaultState(), indicators: [] };
+	c.state = stored.size ? c.loadState() : c.defaultState();
+	pane.cfg = c.state.tabs[0].panes[0];
+	if (!stored.size) pane.cfg.indicators = [];
 	pane.bars = wave(320);
 	pane.buildIndicators = function () {
-		this.inds = c.state.indicators.map(cfg => {
+		this.inds = this.cfg.indicators.map(cfg => {
 			const def = IND.byId.get(cfg.type);
 			return { cfg, def, out: def.calc(IND.source(this.bars), cfg.params, {}),
 				series: Object.fromEntries(def.plots.map(plot => [plot.k, { options: { color: plot.color }, applyOptions(options) { Object.assign(this.options, options); } }])),
@@ -192,11 +198,13 @@ function settingsUi(stored = new Map()) {
 	return { ...result, rows, stored, open, control };
 }
 
-test('보조 지표의 눈 버튼은 모든 차트에서 시리즈를 유지하며 표시와 축 폭을 갱신한다', () => {
+test('보조 지표의 눈 버튼은 시리즈를 유지하며 해당 차트의 표시와 축 폭만 갱신한다', () => {
 	const { c, pane } = settingsUi();
 	pane.addIndicator('rsi');
-	const [cfg] = c.state.indicators;
+	const [cfg] = pane.cfg.indicators;
 	const other = new c.Pane();
+	other.cfg = { indicators: [c.newIndicator('rsi')] };
+	c.state.tabs[0].panes.push(other.cfg);
 	other.bars = pane.bars;
 	pane.buildIndicators.call(other);
 	c.panes.push(other);
@@ -214,42 +222,43 @@ test('보조 지표의 눈 버튼은 모든 차트에서 시리즈를 유지하�
 	});
 	for (const [visible, title, icon] of [[false, '보이기', 'eyeOff'], [true, '숨기기', 'eye']]) {
 		pane.toggleIndicator(cfg.id);
-		c.panes.forEach((chartPane, index) => {
-			const [ind] = chartPane.inds;
-			assert.equal(chartPane.chart.priceScale().options().minimumWidth, widths[index]);
-			assert.equal(ind.eye.title, title);
-			assert.deepEqual(ind.eye.children, [icon]);
-			assert.ok(Object.values(ind.series).every(series => series.options.visible === visible));
-		});
+		const [ind] = pane.inds;
+		assert.equal(pane.chart.priceScale().options().minimumWidth, widths[0]);
+		assert.equal(ind.eye.title, title);
+		assert.deepEqual(ind.eye.children, [icon]);
+		assert.ok(Object.values(ind.series).every(series => series.options.visible === visible));
+		assert.equal(other.chart.priceScale().options().minimumWidth, 88);
+		assert.equal(other.inds[0].eye.title, '숨기기');
+		assert.ok(Object.values(other.inds[0].series).every(series => series.options.visible));
 	}
 });
 
 test('세트 추가·삭제·숨기기·복수 인스턴스·재로딩은 소유한 RSI·매물대에만 적용한다', () => {
 	const { c, pane } = ui();
-	pane.addIndicator('vpsr'); const separate = c.state.indicators[0].id;
-	pane.addIndicator('bulldan'); const a = c.state.indicators.find(x => x.type === 'bulldan');
-	const child = () => c.state.indicators.find(x => x.companionOf === a.id && x.type === 'bulldanRsi');
-	assert.ok(child()); assert.equal(c.state.indicators.filter(x => x.type === 'vpsr').length, 1);
-	pane.updateIndicator(a.id, { ...a.params, rsiLen: 9, os1: 35, os2: 15, ob1: 65, ob2: 85, showProfile: 1 }); a.tf = '4h'; c.indicatorsChanged();
+	pane.addIndicator('vpsr'); const separate = pane.cfg.indicators[0].id;
+	pane.addIndicator('bulldan'); const a = pane.cfg.indicators.find(x => x.type === 'bulldan');
+	const child = () => pane.cfg.indicators.find(x => x.companionOf === a.id && x.type === 'bulldanRsi');
+	assert.ok(child()); assert.equal(pane.cfg.indicators.filter(x => x.type === 'vpsr').length, 1);
+	pane.updateIndicator(a.id, { ...a.params, rsiLen: 9, os1: 35, os2: 15, ob1: 65, ob2: 85, showProfile: 1 }); a.tf = '4h'; c.indicatorsChanged(pane);
 	assert.equal(child().params.rsiLen, 9); assert.deepEqual(plain(IND.byId.get('bulldanRsi').levels(child().params)), [15, 35, 65, 85]); assert.equal(child().tf, '4h');
-	assert.equal(c.state.indicators.filter(x => x.type === 'vpsr').length, 2);
+	assert.equal(pane.cfg.indicators.filter(x => x.type === 'vpsr').length, 2);
 	pane.toggleIndicator(a.id); assert.ok(child().hidden);
 	pane.toggleIndicator(a.id); assert.equal(child().hidden, false);
-	c.state.indicators = c.sanitizeIndicators(plain(c.state.indicators));
+	pane.cfg.indicators = c.sanitizeIndicators(plain(pane.cfg.indicators));
 	assert.equal(child().companionOf, a.id); assert.equal(child().params.rsiLen, 9);
-	const restored = c.state.indicators.find(x => x.id === a.id);
+	const restored = pane.cfg.indicators.find(x => x.id === a.id);
 	pane.updateIndicator(a.id, { ...restored.params, showRsi: 0 }); assert.equal(child(), undefined);
 	pane.updateIndicator(a.id, { ...restored.params, showRsi: 1 }); assert.ok(child());
 	pane.removeIndicator(child().id); assert.equal(child(), undefined); assert.equal(restored.params.showRsi, 0);
-	pane.addIndicator('bulldan'); const other = c.state.indicators.find(x => x.type === 'bulldan' && x.id !== a.id);
-	pane.removeIndicator(a.id); assert.ok(c.state.indicators.some(x => x.id === separate));
-	assert.ok(c.state.indicators.some(x => x.companionOf === other.id));
-	assert.equal(c.state.indicators.some(x => x.id === a.id || x.companionOf === a.id), false);
+	pane.addIndicator('bulldan'); const other = pane.cfg.indicators.find(x => x.type === 'bulldan' && x.id !== a.id);
+	pane.removeIndicator(a.id); assert.ok(pane.cfg.indicators.some(x => x.id === separate));
+	assert.ok(pane.cfg.indicators.some(x => x.companionOf === other.id));
+	assert.equal(pane.cfg.indicators.some(x => x.id === a.id || x.companionOf === a.id), false);
 });
 
 test('설정 창은 체크박스와 선택 목록을 지원하고 RSI 설정은 부모에게 연결된다', async () => {
 	const { c, pane, rows, open, control } = settingsUi();
-	pane.addIndicator('bulldan'); const a = c.state.indicators[0], child = c.state.indicators[1];
+	pane.addIndicator('bulldan'); const a = pane.cfg.indicators[0], child = pane.cfg.indicators[1];
 	open(child.id);
 	assert.match(rows.children[0].textContent, /불장단타왕 ·/);
 	const checkbox = control('200선 표시'); assert.equal(checkbox.type, 'checkbox'); checkbox.checked = false; await checkbox.emit('change');
@@ -263,7 +272,7 @@ test('설정 창은 체크박스와 선택 목록을 지원하고 RSI 설정은 
 
 test('이평선 6개는 표시·색·굵기 한 줄로 편집되고 저장 후 새 앱 상태에서도 유지된다', async () => {
 	const app = settingsUi(), { c, pane, rows, open, control, stored } = app;
-	pane.addIndicator('bulldan'); const a = c.state.indicators[0], expected = {}, original = calc(pane.bars);
+	pane.addIndicator('bulldan'); const a = pane.cfg.indicators[0], expected = {}, original = calc(pane.bars);
 	open(a.id);
 	for (const [i, plot] of IND.byId.get('bulldan').plots.entries()) {
 		const row = all(rows, n => n.className === 'field style-row' && n.children[0]?.textContent === plot.label);
@@ -282,7 +291,7 @@ test('이평선 6개는 표시·색·굵기 한 줄로 편집되고 저장 후 �
 	}
 	assert.deepEqual(plain(pane.inds.find(ind => ind.cfg.id === a.id).out), plain(original.out));
 	c.flushSave(); assert.ok(stored.has('chartdesk.workspace.v1'));
-	const reopened = settingsUi(stored), restored = reopened.c.state.indicators.find(x => x.id === a.id);
+	const reopened = settingsUi(stored), restored = reopened.pane.cfg.indicators.find(x => x.id === a.id);
 	reopened.open(a.id);
 	for (const plot of IND.byId.get('bulldan').plots) {
 		assert.deepEqual({ ...plain(restored.style[plot.k]), hidden: Boolean(restored.style[plot.k].hidden) }, expected[plot.k]);
@@ -296,7 +305,7 @@ test('이평선 6개는 표시·색·굵기 한 줄로 편집되고 저장 후 �
 
 test('RSI 단계 색칠을 끄면 선택한 단색으로 그리고 스타일과 설정이 재실행 뒤에도 남는다', async () => {
 	const { c, pane, rows, open, control, stored } = settingsUi();
-	pane.addIndicator('bulldan'); const a = c.state.indicators[0], child = c.state.indicators[1];
+	pane.addIndicator('bulldan'); const a = pane.cfg.indicators[0], child = pane.cfg.indicators[1];
 	open(child.id);
 	const stages = all(rows, n => n.tag === 'label' && n.children[0]?.textContent === '단계 색칠')[0].children[1];
 	assert.equal(stages.type, 'checkbox'); assert.equal(stages.checked, true);
@@ -357,16 +366,17 @@ function renderUi() {
 
 test('RSI 단계 변경은 단독·세트의 실제 기준선과 저장 복원에 반영되고 이전 고정값은 무시한다', async () => {
 	const app = settingsUi(), { c, pane, rows } = app;
-	pane.addIndicator('bulldan'); const parent = c.state.indicators[0];
+	pane.addIndicator('bulldan'); const parent = pane.cfg.indicators[0];
 	app.open(parent.id);
 	for (const [label, value] of [['과매도 1단계', 35], ['과매도 2단계', 15], ['과매수 1단계', 65], ['과매수 2단계', 85]]) {
 		const input = all(rows, n => n.tag === 'label' && n.children[0]?.textContent === label)[0].children[1];
 		input.value = String(value); await input.emit('change');
 	}
-	c.state.indicators[1].levels = [20, 30, 70, 80];
+	pane.cfg.indicators[1].levels = [20, 30, 70, 80];
 	c.flushSave();
 	const render = renderUi();
 	render.c.state = settingsUi(app.stored).c.state;
+	render.pane.cfg = render.c.state.tabs[0].panes[0];
 	render.pane.buildIndicators();
 	const setRsi = render.pane.inds.find(ind => ind.cfg.type === 'bulldanRsi');
 	assert.deepEqual(setRsi.series.rsi.levels, [15, 35, 65, 85]);
@@ -374,21 +384,21 @@ test('RSI 단계 변경은 단독·세트의 실제 기준선과 저장 복원�
 	render.pane.updateIndicator(parent.id, { ...parent.params, os1: 40, os2: 10, ob1: 60, ob2: 90 }); render.pane.buildIndicators();
 	assert.deepEqual(render.pane.inds.find(ind => ind.cfg.type === 'bulldanRsi').series.rsi.levels, [10, 40, 60, 90]);
 	render.pane.addIndicator('bulldanRsi');
-	const standalone = render.c.state.indicators.find(item => item.type === 'bulldanRsi' && !item.companionOf);
+	const standalone = render.pane.cfg.indicators.find(item => item.type === 'bulldanRsi' && !item.companionOf);
 	standalone.levels = [1, 2];
 	render.pane.updateIndicator(standalone.id, { ...standalone.params, os1: 32, os2: 18, ob1: 68, ob2: 82 }); render.pane.buildIndicators();
 	assert.deepEqual(render.pane.inds.find(ind => ind.cfg.id === standalone.id).series.rsi.levels, [18, 32, 68, 82]);
 	const regular = render.c.newIndicator('rsi', { levels: [25, 75] });
-	render.c.state.indicators.push(regular); render.pane.buildIndicators();
+	render.pane.cfg.indicators.push(regular); render.pane.buildIndicators();
 	assert.deepEqual(render.pane.inds.find(ind => ind.cfg.id === regular.id).series.rsi.levels, [25, 75]);
-	const single = settingsUi(); single.pane.addIndicator('bulldanRsi'); single.open(single.c.state.indicators[0].id);
+	const single = settingsUi(); single.pane.addIndicator('bulldanRsi'); single.open(single.pane.cfg.indicators[0].id);
 	const levels = all(single.rows, n => n.tag === 'label' && n.children[0]?.textContent === '값 (단계 설정을 따름)')[0].children[1];
 	assert.equal(levels.readOnly, true); assert.equal(levels.value, '20, 30, 70, 80');
 });
 
 test('가격 칸 6개 선과 RSI 칸을 만들고 다이버전스는 RSI 패널 좌표로 그린다', () => {
 	const { c, pane, created } = renderUi();
-	pane.addIndicator('bulldan'); pane.buildIndicators();
+	pane.addIndicator('bulldan');
 	assert.equal(created.filter(x => x.panel === 0).length, 6);
 	assert.equal(created.filter(x => x.panel === 1).length, 1);
 	const rsi = pane.inds.find(x => x.def.id === 'bulldanRsi'), series = rsi.series.rsi;
@@ -397,7 +407,31 @@ test('가격 칸 6개 선과 RSI 칸을 만들고 다이버전스는 RSI 패널 
 	const coordinates = [], context = new Proxy({}, { get: (_, key) => (...args) => { if (key === 'moveTo' || key === 'lineTo') coordinates.push(args); } });
 	series.primitive.paneViews()[0].renderer().draw({ useMediaCoordinateSpace: fn => fn({ context, mediaSize: { width: 500, height: 200 } }) });
 	assert.deepEqual(coordinates, [[3, 40], [9, 50]]);
-	pane.toggleIndicator(c.state.indicators[0].id); pane.buildIndicators();
+	pane.toggleIndicator(pane.cfg.indicators[0].id); pane.buildIndicators();
 	assert.equal(pane.inds.some(x => x.def.id === 'bulldanRsi'), false);
-	pane.removeIndicator(c.state.indicators[0].id); pane.buildIndicators(); assert.equal(pane.inds.length, 0);
+	pane.removeIndicator(pane.cfg.indicators[0].id); pane.buildIndicators(); assert.equal(pane.inds.length, 0);
+});
+
+test('전역 지표 하나를 쓰던 저장본은 모든 칸으로 옮겨지고 id는 겹치지 않으며 다시 불러와도 그대로다', () => {
+	const old = { activeTab: 't1', paneSizes: { a: 120, gone: 50 }, indicators: [
+		{ id: 'a', type: 'rsi', params: {} }, { id: 'b', type: 'sma', params: {} },
+	], tabs: [
+		{ id: 't1', layout: 1, active: 0, panes: [{ symbol: 'BINANCE:BTCUSDT', interval: '1h' }, { symbol: 'BINANCE:ETHUSDT', interval: '1h' }] },
+		{ id: 't2', layout: 1, active: 0, panes: [{ symbol: 'BINANCE:BTCUSDT', interval: '4h' }] },
+	] };
+	const stored = new Map([['chartdesk.workspace.v1', JSON.stringify(old)]]);
+	const { c } = settingsUi(stored);
+	const panes = c.state.tabs.flatMap(tab => tab.panes);
+	assert.equal(panes.length, 3);
+	assert.ok(panes.every(pane => pane.indicators.map(x => x.type).join() === 'rsi,sma'));
+	const ids = panes.flatMap(pane => pane.indicators.map(x => x.id));
+	assert.equal(new Set(ids).size, ids.length);
+	assert.equal(panes[0].indicators.map(x => x.id).join(), 'a,b');
+	assert.equal(c.state.indicators, undefined);
+	// 높이는 복사된 rsi마다 남고, 없는 지표의 높이는 버린다
+	for (const pane of panes) assert.equal(c.state.paneSizes[pane.indicators[0].id], 120);
+	assert.equal(c.state.paneSizes.gone, undefined);
+	const once = JSON.stringify(c.state.tabs);
+	stored.set('chartdesk.workspace.v1', JSON.stringify(c.state));
+	assert.equal(JSON.stringify(c.loadState().tabs), once);
 });

@@ -1,0 +1,94 @@
+/* 설정 창의 .lab-body에서 두 계좌를 함께 스크롤한다. */
+.exchange-accounts {
+	min-width: 0;
+	line-height: 1.45;
+	overflow-wrap: anywhere;
+	word-break: keep-all;
+}
+.exchange-accounts .account-toolbar {
+	display: flex;
+	flex-wrap: wrap;
+	align-items: center;
+	gap: 8px;
+	margin-bottom: 12px;
+}
+.exchange-accounts .account-practice-toggle {
+	border-color: var(--border);
+	font-size: 13px;
+	font-weight: 600;
+}
+.exchange-accounts .account-provider {
+	flex: 1 1 220px;
+	min-width: 0;
+	display: grid;
+	grid-template-columns: auto minmax(0, 1fr);
+	align-items: center;
+	gap: 12px;
+	font-weight: 600;
+}
+.exchange-accounts .account-provider select { min-width: 0; width: 100%; }
+.exchange-accounts section[data-mode] {
+	min-width: 0;
+	margin-top: 12px;
+	padding: 12px;
+	background: var(--panel-2);
+	border-radius: var(--radius);
+	border-inline-start: 3px solid var(--accent);
+}
+.exchange-accounts section[data-mode="live"] { border-color: var(--warn); }
+.exchange-accounts .service-heading { flex-wrap: wrap; }
+.exchange-accounts .account-warning { margin: 6px 0; font-size: 12px; color: var(--warn); }
+.exchange-accounts .account-status { margin: 4px 0; font-size: 12px; }
+.exchange-accounts .account-status:empty { margin: 0; }
+.exchange-accounts .account-status.failed { color: var(--bad); }
+.exchange-accounts .account-actions { display: flex; flex-wrap: wrap; gap: 6px; margin-top: 8px; }
+.exchange-accounts :where(.account-toolbar, section[data-mode]) :is(button, input[type="password"], select, .account-check) {
+	min-height: 34px;
+	max-width: 100%;
+}
+.exchange-accounts .account-check {
+	display: flex;
+	align-items: center;
+	gap: 8px;
+	margin-top: 6px;
+	font-size: 13px;
+	cursor: pointer;
+}
+.exchange-accounts .account-check input { flex: none; width: 18px; height: 18px; }
+.exchange-accounts :where(.account-toolbar, section[data-mode]) button { white-space: normal; }
+.exchange-accounts :where(.account-toolbar, section[data-mode]) button:not(.primary, .clear-btn) { background: var(--panel); }
+.exchange-accounts :where(.account-toolbar, section[data-mode]) button:not(.primary, .clear-btn):hover { background: var(--panel-3); }
+.exchange-accounts .account-fields { display: grid; gap: 8px; margin-top: 8px; }
+.exchange-accounts .account-summary { margin-top: 12px; user-select: text; font-variant-numeric: tabular-nums; }
+.exchange-accounts .account-total {
+	margin-top: 8px;
+	display: flex;
+	flex-wrap: wrap;
+	justify-content: space-between;
+	align-items: baseline;
+	gap: 4px;
+}
+.exchange-accounts .account-total strong { font-size: 16px; }
+.account-summary h4 { margin: 12px 0 4px; }
+.account-summary table { width: 100%; table-layout: fixed; border-collapse: collapse; }
+.account-summary th, .account-summary td { text-align: right; padding: 4px 2px; }
+.account-summary th:first-child { text-align: left; width: 22%; }
+.exchange-accounts .account-wallet { display: block; font-size: 12px; color: var(--muted); font-weight: 500; }
+.account-summary thead, .account-summary dt { color: var(--muted); font-size: 12px; }
+.account-summary tbody tr, .exchange-accounts .account-position { border-top: 1px solid var(--panel-3); }
+.exchange-accounts .account-position { padding: 8px 0; }
+.account-summary dl {
+	display: grid;
+	grid-template-columns: repeat(auto-fit, minmax(min(100%, 164px), 1fr));
+	gap: 6px 12px;
+	margin: 6px 0 0;
+}
+.account-summary dd { margin: 0; }
+@media (max-width: 480px) {
+	.exchange-accounts .account-toolbar > * { flex-basis: 100%; }
+	.exchange-accounts section[data-mode] { padding: 10px; }
+	.exchange-accounts :where(.account-toolbar, section[data-mode]) :is(button, input[type="password"], select, .account-check) { min-height: 44px; }
+	.exchange-accounts :where(.account-toolbar, section[data-mode]) :is(input, select) { font-size: 16px; }
+	.exchange-accounts .account-actions button { flex: 1 1 auto; }
+	.exchange-accounts .account-actions .primary { flex-basis: 100%; }
+}
